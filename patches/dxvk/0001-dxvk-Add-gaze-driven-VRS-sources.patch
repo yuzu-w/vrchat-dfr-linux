@@ -1899,11 +1899,11 @@ index 0000000000000000000000000000000000000000..e76a41f37b4c38b88c5a8978c709dd4b
 +    if (fsrProps.minFragmentShadingRateAttachmentTexelSize.width && fsrProps.minFragmentShadingRateAttachmentTexelSize.height)
 +      m_texel = fsrProps.minFragmentShadingRateAttachmentTexelSize;
 +
-+    // Preserve the 8192-pixel coverage of 512 tiles at 16x16 texels on
-+    // devices with smaller attachment texels, without reducing the old capacity.
++    // Support up to 16384-pixel SBS targets (2048 tiles at 8x8 texels, matching
++    // GFX11's 11-bit VRS surface dimension limit) without reducing the old capacity.
 +    const uint32_t maxImageSize = m_device->properties().core.properties.limits.maxImageDimension2D;
-+    m_maxTiles.width = std::min(maxImageSize, std::max(512u, (8192u + m_texel.width - 1u) / m_texel.width));
-+    m_maxTiles.height = std::min(maxImageSize, std::max(512u, (8192u + m_texel.height - 1u) / m_texel.height));
++    m_maxTiles.width = std::min(maxImageSize, std::max(512u, (16384u + m_texel.width - 1u) / m_texel.width));
++    m_maxTiles.height = std::min(maxImageSize, std::max(512u, (16384u + m_texel.height - 1u) / m_texel.height));
 +
 +    return createTargetSlots(m_targets[0]);
 +  }

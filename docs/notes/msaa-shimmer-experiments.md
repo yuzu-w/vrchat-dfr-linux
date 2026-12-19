@@ -28,5 +28,5 @@ This indicates that the shimmering removed by global sample shading came mainly 
 ## Alternatives
 
 - Run VRChat at 2x MSAA with `d3d11.forceSampleRateShading=True`. That applies 2x rotated-grid sample shading to every shader at half the fragment shader cost of 4x, without VRS.
-- Turn MSAA off with `samples=1`, raise the render resolution and keep DFR active. That acts as foveated SSAA, concentrating pixel density inside `full_area`. From `5040x2772`, 2x total pixels is `7128x3920`, which fits under the current `8192 px` VRS attachment limit; 4x total pixels is `10080x5544` and exceeds it.
+- Turn MSAA off with `samples=1`, raise the render resolution and keep DFR active. That acts as foveated SSAA, concentrating pixel density inside `full_area`. From `5040x2772`, 2x total pixels is `7128x3920`, which fits under the `8192 px` VRS attachment limit of the time; 4x total pixels is `10080x5544`, which needs the `16384 px` limit that side-by-side targets have now.
 - Adding TAA in DXVK or with optical flow is not practical here. DXVK lacks object identities and previous-frame skinning matrices for moving avatars, external sub-pixel projection jitter shifts UI and mirrors, and coarse optical flow blocks ghost on thin edges.
