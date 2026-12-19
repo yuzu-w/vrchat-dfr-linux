@@ -1,0 +1,1266 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: vrchat-dfr-linux contributors
+ <vrchat-dfr-linux@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 17:33:21 +0900
+Subject: [dxvk] Add WiVRn depth export sources
+
+Downsample the stereo scene depth into WiVRn's log-encoded linear depth on the GPU, read it back through a host-visible buffer and publish it to WiVRn's WVD1 shared memory ring with a WVDP UDP ping, for WiVRn Application SpaceWarp. Off unless DXVK_WIVRN_DEPTH=1.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/dxvk/dxvk_wivrn_depth.cpp             | 705 ++++++++++++++++++++++
+ src/dxvk/dxvk_wivrn_depth.h               | 219 +++++++
+ src/dxvk/dxvk_wivrn_depth_shm.h           | 109 ++++
+ src/dxvk/meson.build                      |   3 +
+ src/dxvk/shaders/dxvk_wivrn_depth.comp    |   5 +
+ src/dxvk/shaders/dxvk_wivrn_depth.glsl    | 140 +++++
+ src/dxvk/shaders/dxvk_wivrn_depth_ms.comp |   6 +
+ 7 files changed, 1187 insertions(+)
+ create mode 100644 src/dxvk/dxvk_wivrn_depth.cpp
+ create mode 100644 src/dxvk/dxvk_wivrn_depth.h
+ create mode 100644 src/dxvk/dxvk_wivrn_depth_shm.h
+ create mode 100644 src/dxvk/shaders/dxvk_wivrn_depth.comp
+ create mode 100644 src/dxvk/shaders/dxvk_wivrn_depth.glsl
+ create mode 100644 src/dxvk/shaders/dxvk_wivrn_depth_ms.comp
+
+diff --git a/src/dxvk/dxvk_wivrn_depth.cpp b/src/dxvk/dxvk_wivrn_depth.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..b333fc21598b467338dedfd810aeb7b50b883b9f
+--- /dev/null
++++ b/src/dxvk/dxvk_wivrn_depth.cpp
+@@ -0,0 +1,705 @@
++#include "dxvk_wivrn_depth.h"
++
++#include "dxvk_buffer.h"
++#include "dxvk_device.h"
++#include "dxvk_image.h"
++
++#include "../util/log/log.h"
++#include "../util/util_env.h"
++#include "../util/util_string.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdlib>
++#include <cstring>
++#include <thread>
++
++#ifdef _WIN32
++#include "../util/util_win32_compat.h"
++#endif
++
++#include <dxvk_wivrn_depth.h>
++#include <dxvk_wivrn_depth_ms.h>
++
++namespace dxvk {
++
++  namespace {
++
++    bool envFlag(const char* name, bool fallback) {
++      std::string value = env::getEnvVar(name);
++
++      if (value.empty())
++        return fallback;
++
++      return value != "0" && value != "false" && value != "False";
++    }
++
++
++    template<typename T>
++    T envNumber(const char* name, T fallback, T lo, T hi) {
++      std::string value = env::getEnvVar(name);
++
++      if (value.empty())
++        return fallback;
++
++      char* end = nullptr;
++      double parsed = std::strtod(value.c_str(), &end);
++
++      if (end == value.c_str() || !std::isfinite(parsed) || parsed < double(lo) || parsed > double(hi)) {
++        Logger::warn(str::format("WivrnDepth: ignoring ", name, "=", value));
++        return fallback;
++      }
++
++      return T(parsed);
++    }
++
++
++    DxvkWivrnDepthConfig readConfig() {
++      DxvkWivrnDepthConfig c;
++      c.enabled = envFlag("DXVK_WIVRN_DEPTH", false);
++
++      if (!c.enabled)
++        return c;
++
++      std::string path = env::getEnvVar("DXVK_WIVRN_DEPTH_FILE");
++
++      // A Linux path is reached through Wine's Z: drive
++      if (!path.empty() && path[0] == '/') {
++        std::string wine = "Z:";
++
++        for (char ch : path)
++          wine += ch == '/' ? '\\' : ch;
++
++        path = std::move(wine);
++      }
++
++      if (!path.empty())
++        c.shmPath = path;
++
++      c.udpPort     = envNumber<uint16_t>("DXVK_WIVRN_DEPTH_UDP_PORT", c.udpPort, 0u, 65535u);
++      c.colorFormat = VkFormat(envNumber<uint32_t>("DXVK_WIVRN_DEPTH_FMT", uint32_t(c.colorFormat), 0u, 1000000u));
++      c.minWidth    = envNumber<uint32_t>("DXVK_WIVRN_DEPTH_MIN_WIDTH", c.minWidth, 64u, 65536u);
++      c.flipY       = envFlag("DXVK_WIVRN_DEPTH_FLIP_Y", c.flipY);
++      c.swapEyes    = envFlag("DXVK_WIVRN_DEPTH_SWAP_EYES", c.swapEyes);
++      c.reversedZ   = envNumber<int32_t>("DXVK_WIVRN_DEPTH_REVERSED", c.reversedZ, -1, 1);
++      c.nearZ       = envNumber<float>("DXVK_WIVRN_DEPTH_NEAR", c.nearZ, 0.001f, 10.0f);
++      c.farZ        = envNumber<float>("DXVK_WIVRN_DEPTH_FAR", c.farZ, 1.0f, 1.0e6f);
++      c.nearestOnly = env::getEnvVar("DXVK_WIVRN_DEPTH_FILTER") == "nearest";
++      c.log         = envFlag("DXVK_WIVRN_DEPTH_LOG", false);
++
++      if (c.farZ <= c.nearZ * 2.0f) {
++        Logger::warn("WivrnDepth: DXVK_WIVRN_DEPTH_FAR must be well above DXVK_WIVRN_DEPTH_NEAR, using defaults");
++        c.nearZ = 0.001f;
++        c.farZ = 1000.0f;
++      }
++
++      Logger::info(str::format("WivrnDepth: enabled, shm=", c.shmPath, " udp=", c.udpPort,
++        " fmt=", uint32_t(c.colorFormat), " near=", c.nearZ, " far=", c.farZ,
++        " reversed=", c.reversedZ, " flip_y=", c.flipY ? 1 : 0, " swap_eyes=", c.swapEyes ? 1 : 0));
++      return c;
++    }
++
++
++    // Minimal winsock declarations, so that no winsock header has to
++    // be mixed with the windows.h that the rest of DXVK includes.
++    struct WsSockAddrIn {
++      uint16_t family;
++      uint16_t port;      // network byte order
++      uint32_t addr;      // network byte order
++      uint8_t  zero[8];
++    };
++
++#ifdef _WIN32
++    using PFN_WSAStartup = int (WINAPI*)(uint16_t, void*);
++    using PFN_socket     = uintptr_t (WINAPI*)(int, int, int);
++    using PFN_sendto     = int (WINAPI*)(uintptr_t, const char*, int, int, const void*, int);
++    using PFN_closesocket = int (WINAPI*)(uintptr_t);
++#endif
++
++    constexpr uintptr_t InvalidSocket = ~uintptr_t(0u);
++
++    uint16_t toNet16(uint16_t v) {
++      return uint16_t((v >> 8) | (v << 8));
++    }
++
++  }
++
++
++  const DxvkWivrnDepthConfig& dxvkWivrnDepthConfig() {
++    static const DxvkWivrnDepthConfig s_config = readConfig();
++    return s_config;
++  }
++
++
++  DxvkWivrnDepth::DxvkWivrnDepth(DxvkDevice* device)
++  : m_device(device), m_config(dxvkWivrnDepthConfig()) {
++    m_worker = dxvk::thread([this] { runWorker(); });
++  }
++
++
++  DxvkWivrnDepth::~DxvkWivrnDepth() {
++    { std::unique_lock lock(m_mutex);
++      m_stop = true;
++      m_cond.notify_all();
++    }
++
++    m_worker.join();
++
++    closeUdp();
++    closeShm();
++
++    auto vk = m_device->vkd();
++
++    if (m_pipelineSs)
++      vk->vkDestroyPipeline(vk->device(), m_pipelineSs, nullptr);
++    if (m_pipelineMs)
++      vk->vkDestroyPipeline(vk->device(), m_pipelineMs, nullptr);
++  }
++
++
++  void DxvkWivrnDepth::notePass(
++          VkExtent2D            extent,
++          uint32_t              layers,
++          VkFormat              colorFormat,
++    const Rc<DxvkImage>&        depthImage,
++          bool                  depthCleared,
++          float                 depthClearValue) {
++    if (m_failed || depthImage == nullptr)
++      return;
++
++    if (m_config.colorFormat != VK_FORMAT_UNDEFINED && colorFormat != m_config.colorFormat)
++      return;
++
++    if (extent.width < m_config.minWidth)
++      return;
++
++    // Side-by-side eyes in one layer, or one eye per layer
++    bool sideBySide = layers == 1u && extent.width >= extent.height;
++    bool layered = layers == 2u;
++
++    if (!sideBySide && !layered)
++      return;
++
++    if (!(depthImage->formatInfo()->aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT))
++      return;
++
++    // Mirrors and other cameras can use the same format. The main camera
++    // renders last before the submit, so keep the latest of the largest.
++    uint64_t area = uint64_t(extent.width) * extent.height * layers;
++
++    if (m_candidate.dirty && area < m_candidateArea)
++      return;
++
++    bool sameImage = m_candidate.image == depthImage;
++
++    m_candidate.image = depthImage;
++    m_candidate.extent = extent;
++    m_candidate.layers = layers;
++    m_candidate.dirty = true;
++    m_candidateArea = area;
++
++    if (depthCleared)
++      m_candidate.reversedZ = depthClearValue < 0.5f;
++    else if (!sameImage)
++      m_candidate.reversedZ = true;
++  }
++
++
++  bool DxvkWivrnDepth::beginCapture(DxvkWivrnDepthCapture& capture) {
++    logStats();
++
++    if (m_failed || !m_candidate.dirty)
++      return false;
++
++    Candidate candidate = std::move(m_candidate);
++    m_candidate = Candidate();
++    m_candidateArea = 0u;
++
++    if (!m_shm && !openShm())
++      return false;
++
++    const auto& server = m_shm->server;
++
++    if (__atomic_load_n(&server.magic, __ATOMIC_ACQUIRE) != wivrn_depth::ShmMagic
++     || __atomic_load_n(&server.version, __ATOMIC_ACQUIRE) != wivrn_depth::ShmVersion
++     || !__atomic_load_n(&server.serverActive, __ATOMIC_ACQUIRE)) {
++      m_statInactive++;
++      return false;
++    }
++
++    if (!(candidate.image->info().usage & VK_IMAGE_USAGE_SAMPLED_BIT)) {
++      Logger::err("WivrnDepth: depth buffer cannot be sampled, disabling depth export");
++      m_failed = true;
++      return false;
++    }
++
++    if (!m_layout && !createPipelines()) {
++      m_failed = true;
++      return false;
++    }
++
++    uint32_t dstW = __atomic_load_n(&server.requestedWidth, __ATOMIC_RELAXED);
++    uint32_t dstH = __atomic_load_n(&server.requestedHeight, __ATOMIC_RELAXED);
++    uint32_t precision = __atomic_load_n(&server.requestedPrecision, __ATOMIC_RELAXED);
++
++    dstW = std::clamp(dstW, wivrn_depth::MinDim, wivrn_depth::MaxDim) & ~1u;
++    dstH = std::clamp(dstH, wivrn_depth::MinDim, wivrn_depth::MaxDim) & ~1u;
++    precision = std::clamp<uint32_t>(precision ? precision : 12u,
++      wivrn_depth::MinPrecision, wivrn_depth::MaxPrecision);
++
++    // Find a free readback slot. A slot stays busy until the worker
++    // has published or dropped its contents.
++    uint32_t slotIndex = SlotCount;
++
++    for (uint32_t i = 0u; i < SlotCount; i++) {
++      if (!m_slots[i].busy.load(std::memory_order_acquire)) {
++        slotIndex = i;
++        break;
++      }
++    }
++
++    if (slotIndex == SlotCount) {
++      m_statNoSlot++;
++      return false;
++    }
++
++    auto& slot = m_slots[slotIndex];
++    VkDeviceSize size = VkDeviceSize(dstW) * dstH * 2u * sizeof(uint16_t);
++
++    if (!ensureSlot(slot, size)) {
++      m_failed = true;
++      return false;
++    }
++
++    bool sideBySide = candidate.layers == 1u;
++    bool reversed = m_config.reversedZ < 0 ? candidate.reversedZ : m_config.reversedZ > 0;
++    VkSampleCountFlagBits samples = candidate.image->info().sampleCount;
++
++    uint32_t flags = 0u;
++
++    if (m_config.flipY)
++      flags |= WivrnDepthFlipY;
++    if (reversed)
++      flags |= WivrnDepthReversedZ;
++    if (sideBySide)
++      flags |= WivrnDepthSideBySide;
++    if (m_config.nearestOnly)
++      flags |= WivrnDepthNearest;
++    if (m_config.swapEyes)
++      flags |= WivrnDepthSwapEyes;
++
++    capture.slot = slotIndex;
++    capture.image = std::move(candidate.image);
++    capture.buffer = slot.buffer;
++    capture.layout = m_layout;
++    capture.pipeline = samples == VK_SAMPLE_COUNT_1_BIT ? m_pipelineSs : m_pipelineMs;
++    capture.push.srcWidth = sideBySide ? candidate.extent.width / 2u : candidate.extent.width;
++    capture.push.srcHeight = candidate.extent.height;
++    capture.push.dstWidth = dstW;
++    capture.push.dstHeight = dstH;
++    capture.push.flags = flags;
++    capture.push.samples = uint32_t(samples);
++    capture.push.qmax = (1u << precision) - 1u;
++    capture.push.nearZ = m_config.nearZ;
++    capture.push.farZ = m_config.farZ;
++    capture.push.invLogRange = 1.0f / std::log2(m_config.farZ / m_config.nearZ);
++    capture.groupsX = (dstW / 2u + 7u) / 8u;
++    capture.groupsY = (dstH + 7u) / 8u;
++
++    slot.busy.store(true, std::memory_order_release);
++    return true;
++  }
++
++
++  void DxvkWivrnDepth::endCapture(DxvkWivrnDepthCapture& capture) {
++    Job job;
++    job.slot = capture.slot;
++    job.width = uint16_t(capture.push.dstWidth);
++    job.height = uint16_t(capture.push.dstHeight);
++    job.precision = uint8_t(std::log2(float(capture.push.qmax + 1u)) + 0.5f);
++    job.flags = wivrn_depth::SlotFlagValid;
++    job.nearZ = capture.push.nearZ;
++    job.farZ = capture.push.farZ;
++    job.echoedServerFrame = __atomic_load_n(&m_shm->server.serverFrameId, __ATOMIC_ACQUIRE);
++    job.recorded = std::chrono::steady_clock::now();
++
++    if (capture.push.flags & WivrnDepthReversedZ)
++      job.flags |= wivrn_depth::SlotFlagReversedZ;
++    if (!(capture.push.flags & WivrnDepthSideBySide))
++      job.flags |= wivrn_depth::SlotFlagStereoSpi;
++
++    m_statCaptured++;
++
++    std::unique_lock lock(m_mutex);
++    m_jobs.push_back(job);
++    m_cond.notify_one();
++  }
++
++
++  bool DxvkWivrnDepth::openShm() {
++#ifdef _WIN32
++    auto now = std::chrono::steady_clock::now();
++
++    if (now < m_nextOpen)
++      return false;
++
++    m_nextOpen = now + std::chrono::seconds(2);
++
++    HANDLE file = CreateFileA(m_config.shmPath.c_str(), GENERIC_READ | GENERIC_WRITE,
++      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
++
++    if (file == INVALID_HANDLE_VALUE)
++      return false;
++
++    LARGE_INTEGER fileSize = { };
++
++    if (!GetFileSizeEx(file, &fileSize) || uint64_t(fileSize.QuadPart) < sizeof(wivrn_depth::Shm)) {
++      // The server sizes the file when it starts listening
++      CloseHandle(file);
++      return false;
++    }
++
++    HANDLE map = CreateFileMappingA(file, nullptr, PAGE_READWRITE, 0, 0, nullptr);
++
++    if (!map) {
++      CloseHandle(file);
++      return false;
++    }
++
++    void* view = MapViewOfFile(map, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, sizeof(wivrn_depth::Shm));
++
++    if (!view) {
++      CloseHandle(map);
++      CloseHandle(file);
++      return false;
++    }
++
++    m_file = file;
++    m_map = map;
++    m_shm = static_cast<wivrn_depth::Shm*>(view);
++
++    // Continue after any earlier producer, the server skips older frames
++    const auto& producer = m_shm->producer;
++
++    if (__atomic_load_n(&producer.producerMagic, __ATOMIC_ACQUIRE) == wivrn_depth::ShmMagic
++     && __atomic_load_n(&producer.producerVersion, __ATOMIC_ACQUIRE) == wivrn_depth::ShmVersion)
++      m_frameSeq = __atomic_load_n(&producer.latestFrameSeq, __ATOMIC_ACQUIRE);
++
++    Logger::info(str::format("WivrnDepth: opened ", m_config.shmPath));
++    return true;
++#else
++    return false;
++#endif
++  }
++
++
++  void DxvkWivrnDepth::closeShm() {
++#ifdef _WIN32
++    if (m_shm)
++      UnmapViewOfFile(m_shm);
++    if (m_map)
++      CloseHandle(HANDLE(m_map));
++    if (m_file)
++      CloseHandle(HANDLE(m_file));
++#endif
++    m_shm = nullptr;
++    m_map = nullptr;
++    m_file = nullptr;
++  }
++
++
++  bool DxvkWivrnDepth::createPipelines() {
++    try {
++      DxvkDescriptorSetLayoutBinding bindings[2] = {
++        { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  1u, VK_SHADER_STAGE_COMPUTE_BIT },
++        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u, VK_SHADER_STAGE_COMPUTE_BIT },
++      };
++
++      m_layout = m_device->createBuiltInPipelineLayout(0u, VK_SHADER_STAGE_COMPUTE_BIT,
++        sizeof(DxvkWivrnDepthPushData), 2u, bindings);
++
++      m_pipelineSs = m_device->createBuiltInComputePipeline(m_layout,
++        util::DxvkBuiltInShaderStage(dxvk_wivrn_depth, nullptr));
++      m_pipelineMs = m_device->createBuiltInComputePipeline(m_layout,
++        util::DxvkBuiltInShaderStage(dxvk_wivrn_depth_ms, nullptr));
++      return true;
++    } catch (const DxvkError& e) {
++      Logger::err(str::format("WivrnDepth: cannot create pipelines: ", e.message()));
++      return false;
++    }
++  }
++
++
++  bool DxvkWivrnDepth::ensureSlot(ReadbackSlot& slot, VkDeviceSize size) {
++    if (slot.buffer != nullptr && slot.size >= size)
++      return true;
++
++    DxvkBufferCreateInfo info = { };
++    info.size = VkDeviceSize(wivrn_depth::MaxPixels) * sizeof(uint16_t);
++    info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
++    info.stages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT;
++    info.access = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT;
++    info.debugName = "WiVRn depth readback";
++
++    // Cached memory makes the worker's copy fast, coherent memory is the fallback
++    const std::array<VkMemoryPropertyFlags, 2> memTypes = {{
++      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
++      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
++    }};
++
++    for (auto memType : memTypes) {
++      try {
++        slot.buffer = m_device->createBuffer(info, memType);
++        slot.size = info.size;
++
++        if (slot.buffer->mapPtr(0))
++          return true;
++      } catch (const DxvkError&) {
++        // Try the next memory type
++      }
++    }
++
++    Logger::err("WivrnDepth: cannot allocate a host-visible readback buffer");
++    slot.buffer = nullptr;
++    slot.size = 0u;
++    return false;
++  }
++
++
++  void DxvkWivrnDepth::runWorker() {
++    env::setThreadName("dxvk-wivrn-depth");
++    openUdp();
++
++    while (true) {
++      Job job;
++
++      { std::unique_lock lock(m_mutex);
++        m_cond.wait(lock, [this] { return m_stop || !m_jobs.empty(); });
++
++        if (m_stop)
++          break;
++
++        job = m_jobs.front();
++        m_jobs.pop_front();
++      }
++
++      // Wait for the GPU without blocking the game: the buffer stays
++      // in use until the command list that wrote it has completed.
++      auto& slot = m_slots[job.slot];
++      bool done = false;
++
++      while (true) {
++        if (!slot.buffer->isInUse(DxvkAccess::Write)) {
++          done = true;
++          break;
++        }
++
++        if (std::chrono::steady_clock::now() - job.recorded > std::chrono::milliseconds(100))
++          break;
++
++        { std::unique_lock lock(m_mutex);
++          if (m_stop)
++            break;
++        }
++
++        std::this_thread::sleep_for(std::chrono::microseconds(250));
++      }
++
++      if (done)
++        publish(job);
++      else
++        m_statDropped++;
++
++      slot.busy.store(false, std::memory_order_release);
++    }
++
++    // Anything left was recorded but will never be published
++    std::unique_lock lock(m_mutex);
++
++    for (const auto& job : m_jobs)
++      m_slots[job.slot].busy.store(false, std::memory_order_release);
++
++    m_jobs.clear();
++  }
++
++
++  void DxvkWivrnDepth::publish(const Job& job) {
++    auto* shm = m_shm;
++
++    if (!shm)
++      return;
++
++    uint64_t frameSeq = ++m_frameSeq;
++    uint32_t slotIdx = uint32_t(frameSeq % wivrn_depth::NumSlots);
++    auto& dst = shm->slots[slotIdx];
++
++    uint32_t payloadBytes = uint32_t(job.width) * job.height * 2u * sizeof(uint16_t);
++
++    // Seqlock: odd while writing, even when stable
++    uint32_t oldSeq = __atomic_load_n(&dst.hdr.stateSeq, __ATOMIC_RELAXED);
++    uint32_t oddSeq = (oldSeq + 1u) | 1u;
++    __atomic_store_n(&dst.hdr.stateSeq, oddSeq, __ATOMIC_RELAXED);
++    __atomic_thread_fence(__ATOMIC_RELEASE);
++
++    std::memcpy(dst.pixels, m_slots[job.slot].buffer->mapPtr(0), payloadBytes);
++
++    dst.hdr.flags = job.flags;
++    dst.hdr.frameSeq = frameSeq;
++    dst.hdr.producerTimestampNs = 0; // Wine's clock is not CLOCK_MONOTONIC, the UDP ping times the frame
++    dst.hdr.echoedServerFrame = job.echoedServerFrame;
++    dst.hdr.width = job.width;
++    dst.hdr.height = job.height;
++    dst.hdr.depthFormat = wivrn_depth::FormatLogDepth;
++    dst.hdr.precisionBits = job.precision;
++    dst.hdr.reserved0 = 0u;
++    dst.hdr.nearZ[0] = job.nearZ;
++    dst.hdr.nearZ[1] = job.nearZ;
++    dst.hdr.farZ[0] = job.farZ;
++    dst.hdr.farZ[1] = job.farZ;
++    dst.hdr.payloadBytes = payloadBytes;
++    dst.hdr.reserved1 = 0u;
++
++    __atomic_store_n(&dst.hdr.stateSeq, oddSeq + 1u, __ATOMIC_RELEASE);
++
++    // Directory, then the commit word last
++    auto& producer = shm->producer;
++    __atomic_store_n(&producer.producerMagic, wivrn_depth::ShmMagic, __ATOMIC_RELAXED);
++    __atomic_store_n(&producer.producerVersion, wivrn_depth::ShmVersion, __ATOMIC_RELAXED);
++    __atomic_store_n(&producer.latestSlot, slotIdx, __ATOMIC_RELAXED);
++#ifdef _WIN32
++    __atomic_store_n(&producer.producerPid, uint64_t(GetCurrentProcessId()), __ATOMIC_RELAXED);
++#endif
++    __atomic_store_n(&producer.latestFrameSeq, frameSeq, __ATOMIC_RELEASE);
++
++    sendPing(slotIdx, frameSeq);
++    m_statPublished++;
++
++    auto latencyUs = uint32_t(std::chrono::duration_cast<std::chrono::microseconds>(
++      std::chrono::steady_clock::now() - job.recorded).count());
++    m_statLatencySumUs += latencyUs;
++
++    uint32_t maxUs = m_statLatencyMaxUs.load();
++    while (latencyUs > maxUs && !m_statLatencyMaxUs.compare_exchange_weak(maxUs, latencyUs))
++      continue;
++  }
++
++
++  void DxvkWivrnDepth::openUdp() {
++#ifdef _WIN32
++    if (!m_config.udpPort)
++      return;
++
++    HMODULE ws2 = LoadLibraryA("ws2_32.dll");
++
++    if (!ws2) {
++      Logger::warn("WivrnDepth: ws2_32.dll not available, no UDP ping");
++      return;
++    }
++
++    auto pWSAStartup = reinterpret_cast<PFN_WSAStartup>(reinterpret_cast<void*>(GetProcAddress(ws2, "WSAStartup")));
++    auto pSocket     = reinterpret_cast<PFN_socket>(reinterpret_cast<void*>(GetProcAddress(ws2, "socket")));
++    auto pSendto     = GetProcAddress(ws2, "sendto");
++
++    alignas(8) uint8_t wsaData[1024] = { };
++
++    if (!pWSAStartup || !pSocket || !pSendto || pWSAStartup(0x0202u, wsaData) != 0) {
++      Logger::warn("WivrnDepth: winsock initialization failed, no UDP ping");
++      FreeLibrary(ws2);
++      return;
++    }
++
++    // AF_INET = 2, SOCK_DGRAM = 2, IPPROTO_UDP = 17
++    uintptr_t s = pSocket(2, 2, 17);
++
++    if (s == InvalidSocket) {
++      Logger::warn("WivrnDepth: cannot create UDP socket, no UDP ping");
++      FreeLibrary(ws2);
++      return;
++    }
++
++    m_ws2 = ws2;
++    m_socket = s;
++    m_sendto = reinterpret_cast<void*>(pSendto);
++#endif
++  }
++
++
++  void DxvkWivrnDepth::sendPing(uint32_t slot, uint64_t frameSeq) {
++#ifdef _WIN32
++    if (m_socket == InvalidSocket)
++      return;
++
++    wivrn_depth::UdpPacket packet = { };
++    packet.magic = wivrn_depth::UdpMagic;
++    packet.version = wivrn_depth::UdpVersion;
++    packet.slotIdx = uint16_t(slot);
++    packet.frameSeq = frameSeq;
++    packet.producerTimestampNs = 0;
++
++    WsSockAddrIn addr = { };
++    addr.family = 2u;                    // AF_INET
++    addr.port = toNet16(m_config.udpPort);
++    addr.addr = 0x0100007fu;             // 127.0.0.1, network order
++
++    auto pSendto = reinterpret_cast<PFN_sendto>(m_sendto);
++    pSendto(m_socket, reinterpret_cast<const char*>(&packet), int(sizeof(packet)), 0, &addr, int(sizeof(addr)));
++#endif
++  }
++
++
++  void DxvkWivrnDepth::closeUdp() {
++#ifdef _WIN32
++    if (m_socket != InvalidSocket && m_ws2) {
++      auto pClose = reinterpret_cast<PFN_closesocket>(reinterpret_cast<void*>(
++        GetProcAddress(HMODULE(m_ws2), "closesocket")));
++
++      if (pClose)
++        pClose(m_socket);
++    }
++
++    if (m_ws2)
++      FreeLibrary(HMODULE(m_ws2));
++#endif
++    m_socket = InvalidSocket;
++    m_ws2 = nullptr;
++    m_sendto = nullptr;
++  }
++
++
++  void DxvkWivrnDepth::logStats() {
++    uint32_t published = m_statPublished.load();
++
++    if (!m_loggedFirst && published) {
++      m_loggedFirst = true;
++      Logger::info("WivrnDepth: first depth frame published to WiVRn");
++    }
++
++    if (!m_config.log)
++      return;
++
++    auto now = std::chrono::steady_clock::now();
++
++    if (now < m_nextLog)
++      return;
++
++    if (m_nextLog != std::chrono::steady_clock::time_point()) {
++      uint32_t count = m_statPublished.exchange(0u);
++      uint64_t sumUs = m_statLatencySumUs.exchange(0u);
++      uint32_t maxUs = m_statLatencyMaxUs.exchange(0u);
++
++      Logger::info(str::format("WivrnDepth: 5 s: captured=", m_statCaptured.exchange(0u),
++        " published=", count,
++        " latency_ms(avg/max)=", count ? double(sumUs) / count / 1000.0 : 0.0, "/", double(maxUs) / 1000.0,
++        " dropped=", m_statDropped.exchange(0u),
++        " no_slot=", m_statNoSlot,
++        " server_inactive=", m_statInactive,
++        " shm=", m_shm ? "open" : "closed"));
++      m_statNoSlot = 0u;
++      m_statInactive = 0u;
++    }
++
++    m_nextLog = now + std::chrono::seconds(5);
++  }
++
++}
+diff --git a/src/dxvk/dxvk_wivrn_depth.h b/src/dxvk/dxvk_wivrn_depth.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..6be0ee903dbe5d371a5a2031c924fc0b4933554c
+--- /dev/null
++++ b/src/dxvk/dxvk_wivrn_depth.h
+@@ -0,0 +1,219 @@
++#pragma once
++
++// Depth export for WiVRn Application SpaceWarp.
++//
++// The scene pass that gaze VRS already identifies (RGBA16F, side-by-side or
++// two layers) also carries the stereo depth buffer. When the game hands a
++// frame to the VR runtime (Proton's vrclient calls the interop
++// FlushRenderingCommands on every Submit), the last such depth buffer is
++// downsampled on the GPU into a host-visible buffer, converted to WiVRn's
++// log-encoded linear depth, and a worker thread copies it into WiVRn's
++// "WVD1" shared memory ring once the GPU is done, then sends a "WVDP" ping.
++//
++// Everything is off unless DXVK_WIVRN_DEPTH=1.
++
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++#include <deque>
++#include <string>
++
++#include "dxvk_include.h"
++#include "dxvk_wivrn_depth_shm.h"
++
++#include "../util/thread.h"
++
++namespace dxvk {
++
++  class DxvkBuffer;
++  class DxvkDevice;
++  class DxvkImage;
++  class DxvkPipelineLayout;
++
++  /**
++   * \brief Settings, read once from DXVK_WIVRN_DEPTH_* variables
++   */
++  struct DxvkWivrnDepthConfig {
++    bool        enabled     = false;
++    std::string shmPath     = "Z:\\dev\\shm\\wivrn_ext_depth";
++    uint16_t    udpPort     = 9022u;
++    VkFormat    colorFormat = VK_FORMAT_R16G16B16A16_SFLOAT; // 0 = any
++    uint32_t    minWidth    = 1024u;
++    bool        flipY       = true;   // VRChat's scene pass is stored bottom-up
++    bool        swapEyes    = false;
++    int32_t     reversedZ   = -1;     // -1 = from the depth clear value, default reversed
++    float       nearZ       = 0.001f;  // VRChat with the forced 1 mm near clip
++    float       farZ        = 1000.0f;
++    bool        nearestOnly = false;
++    bool        log         = false;
++  };
++
++  const DxvkWivrnDepthConfig& dxvkWivrnDepthConfig();
++
++  inline bool dxvkWivrnDepthEnabled() {
++    return dxvkWivrnDepthConfig().enabled;
++  }
++
++  /**
++   * \brief Push data of the downsample shader
++   *
++   * Must match dxvk_wivrn_depth.glsl.
++   */
++  struct DxvkWivrnDepthPushData {
++    uint32_t srcWidth;      // per eye
++    uint32_t srcHeight;
++    uint32_t dstWidth;      // per eye, even
++    uint32_t dstHeight;
++    uint32_t flags;         // DxvkWivrnDepthShaderFlag
++    uint32_t samples;
++    uint32_t qmax;
++    float    nearZ;
++    float    farZ;
++    float    invLogRange;   // 1 / log2(far / near)
++  };
++
++  enum DxvkWivrnDepthShaderFlag : uint32_t {
++    WivrnDepthFlipY       = 1u << 0,
++    WivrnDepthReversedZ   = 1u << 1,
++    WivrnDepthSideBySide  = 1u << 2,
++    WivrnDepthNearest     = 1u << 3,
++    WivrnDepthSwapEyes    = 1u << 4,
++  };
++
++  /**
++   * \brief Everything the context needs to record one capture
++   */
++  struct DxvkWivrnDepthCapture {
++    uint32_t                  slot = 0u;
++    Rc<DxvkImage>             image;
++    Rc<DxvkBuffer>            buffer;
++    const DxvkPipelineLayout* layout = nullptr;
++    VkPipeline                pipeline = VK_NULL_HANDLE;
++    DxvkWivrnDepthPushData    push = { };
++    uint32_t                  groupsX = 0u;
++    uint32_t                  groupsY = 0u;
++  };
++
++  class DxvkWivrnDepth {
++
++  public:
++
++    explicit DxvkWivrnDepth(DxvkDevice* device);
++    ~DxvkWivrnDepth();
++
++    /**
++     * \brief Notes a render pass as a depth source candidate
++     *
++     * Called from the CS thread when a render pass begins.
++     */
++    void notePass(
++            VkExtent2D            extent,
++            uint32_t              layers,
++            VkFormat              colorFormat,
++      const Rc<DxvkImage>&        depthImage,
++            bool                  depthCleared,
++            float                 depthClearValue);
++
++    /**
++     * \brief Prepares a capture of the latest candidate
++     *
++     * Called from the CS thread on a VR submit. Returns \c false if
++     * there is nothing new to capture, WiVRn is not listening, or no
++     * readback slot is free.
++     */
++    bool beginCapture(DxvkWivrnDepthCapture& capture);
++
++    /**
++     * \brief Hands a recorded capture to the worker
++     */
++    void endCapture(DxvkWivrnDepthCapture& capture);
++
++  private:
++
++    struct Candidate {
++      Rc<DxvkImage> image;
++      VkExtent2D    extent = { };
++      uint32_t      layers = 0u;
++      bool          reversedZ = true;
++      bool          dirty = false;
++    };
++
++    struct ReadbackSlot {
++      Rc<DxvkBuffer>        buffer;
++      VkDeviceSize          size = 0u;
++      std::atomic<bool>     busy = { false };
++    };
++
++    struct Job {
++      uint32_t slot = 0u;
++      uint16_t width = 0u;
++      uint16_t height = 0u;
++      uint8_t  precision = 0u;
++      uint32_t flags = 0u;
++      float    nearZ = 0.0f;
++      float    farZ = 0.0f;
++      uint64_t echoedServerFrame = 0u;
++      std::chrono::steady_clock::time_point recorded;
++    };
++
++    static constexpr uint32_t SlotCount = 3u;
++
++    DxvkDevice*               m_device;
++    const DxvkWivrnDepthConfig& m_config;
++
++    Candidate                 m_candidate;
++    uint64_t                  m_candidateArea = 0u;
++
++    // Shared memory, opened lazily on the CS thread, used by the worker
++    void*                     m_file = nullptr;
++    void*                     m_map = nullptr;
++    wivrn_depth::Shm*         m_shm = nullptr;
++    std::chrono::steady_clock::time_point m_nextOpen = { };
++    uint64_t                  m_frameSeq = 0u;
++
++    std::array<ReadbackSlot, SlotCount> m_slots;
++
++    const DxvkPipelineLayout* m_layout = nullptr;
++    VkPipeline                m_pipelineSs = VK_NULL_HANDLE;
++    VkPipeline                m_pipelineMs = VK_NULL_HANDLE;
++    bool                      m_failed = false;
++
++    dxvk::mutex               m_mutex;
++    dxvk::condition_variable  m_cond;
++    std::deque<Job>           m_jobs;
++    bool                      m_stop = false;
++    dxvk::thread              m_worker;
++
++    // UDP through ws2_32, loaded at run time
++    void*                     m_ws2 = nullptr;
++    uintptr_t                 m_socket = ~uintptr_t(0u);
++    void*                     m_sendto = nullptr;
++
++    // Statistics, logged every 5 s with DXVK_WIVRN_DEPTH_LOG=1
++    std::atomic<uint32_t>     m_statCaptured = { 0u };
++    std::atomic<uint32_t>     m_statPublished = { 0u };
++    std::atomic<uint32_t>     m_statDropped = { 0u };
++    std::atomic<uint64_t>     m_statLatencySumUs = { 0u };   // recorded -> published
++    std::atomic<uint32_t>     m_statLatencyMaxUs = { 0u };
++    uint32_t                  m_statNoSlot = 0u;
++    uint32_t                  m_statInactive = 0u;
++    std::chrono::steady_clock::time_point m_nextLog = { };
++    bool                      m_loggedFirst = false;
++
++    bool openShm();
++    void closeShm();
++    bool createPipelines();
++    bool ensureSlot(ReadbackSlot& slot, VkDeviceSize size);
++
++    void runWorker();
++    void publish(const Job& job);
++    void openUdp();
++    void sendPing(uint32_t slot, uint64_t frameSeq);
++    void closeUdp();
++
++    void logStats();
++
++  };
++
++}
+diff --git a/src/dxvk/dxvk_wivrn_depth_shm.h b/src/dxvk/dxvk_wivrn_depth_shm.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..dda04f08cbfa2667d9b44cddc69ec7d709bb5c73
+--- /dev/null
++++ b/src/dxvk/dxvk_wivrn_depth_shm.h
+@@ -0,0 +1,109 @@
++#pragma once
++
++// WiVRn external depth ABI ("WVD1" shared memory ring + "WVDP" UDP ping).
++//
++// Must stay byte-identical to wivrn::ext_depth_ipc in WiVRn's
++// server/driver/external_depth.h and to tools/mock_external_depth.py.
++// The WiVRn server creates and sizes the file; producers only open it.
++
++#include <cstddef>
++#include <cstdint>
++
++namespace dxvk::wivrn_depth {
++
++  constexpr uint32_t ShmMagic   = 0x31445657u; // "WVD1"
++  constexpr uint32_t ShmVersion = 1u;
++  constexpr uint32_t NumSlots   = 4u;
++  constexpr uint32_t MaxDim     = 512u;
++  constexpr uint32_t MinDim     = 16u;
++  constexpr uint32_t MaxPixels  = MaxDim * MaxDim * 2u;
++
++  constexpr uint32_t UdpMagic   = 0x50445657u; // "WVDP"
++  constexpr uint16_t UdpVersion = 1u;
++
++  constexpr uint8_t FormatLogDepth = 1u;       // wivrn::spacewarp_depth_format::d16_log_depth
++  constexpr uint8_t MinPrecision   = 10u;
++  constexpr uint8_t MaxPrecision   = 16u;
++
++  enum SlotFlags : uint32_t {
++    SlotFlagValid         = 1u << 0,
++    SlotFlagReversedZ     = 1u << 1,
++    SlotFlagInfiniteFar   = 1u << 2,
++    SlotFlagDiscontinuity = 1u << 3,
++    SlotFlagStereoSpi     = 1u << 4,
++  };
++
++  // Written only by the WiVRn server
++  struct alignas(64) ServerControl {
++    uint32_t magic;
++    uint32_t version;
++    uint32_t totalSize;
++    uint32_t serverActive;
++    uint16_t requestedWidth;
++    uint16_t requestedHeight;
++    uint8_t  requestedFormat;
++    uint8_t  requestedPrecision;
++    uint8_t  activeFpsDivider;
++    uint8_t  reserved0;
++    uint64_t serverFrameId;
++    int64_t  serverMonotonicNs;
++    uint32_t serverPid;
++    uint32_t reserved1[5];
++  };
++
++  // Written only by the producer
++  struct alignas(64) ProducerHeader {
++    uint32_t producerMagic;
++    uint32_t producerVersion;
++    uint32_t latestSlot;
++    uint32_t reserved0;
++    uint64_t latestFrameSeq;   // commit word, written last
++    uint64_t producerPid;
++    uint32_t reserved1[8];
++  };
++
++  struct alignas(64) SlotHeader {
++    uint32_t stateSeq;         // seqlock: odd while writing
++    uint32_t flags;
++    uint64_t frameSeq;
++    int64_t  producerTimestampNs;
++    uint64_t echoedServerFrame;
++    uint16_t width;
++    uint16_t height;
++    uint8_t  depthFormat;
++    uint8_t  precisionBits;
++    uint16_t reserved0;
++    float    nearZ[2];
++    float    farZ[2];
++    uint32_t payloadBytes;
++    uint32_t reserved1;
++  };
++
++  struct alignas(64) Slot {
++    SlotHeader hdr;
++    uint16_t   pixels[MaxPixels]; // eye 0 then eye 1, row 0 = top of the eye
++  };
++
++  struct Shm {
++    ServerControl  server;
++    ProducerHeader producer;
++    Slot           slots[NumSlots];
++  };
++
++  struct UdpPacket {
++    uint32_t magic;
++    uint16_t version;
++    uint16_t slotIdx;
++    uint64_t frameSeq;
++    int64_t  producerTimestampNs;
++  };
++
++  static_assert(sizeof(ServerControl) == 64);
++  static_assert(sizeof(ProducerHeader) == 64);
++  static_assert(sizeof(SlotHeader) == 64);
++  static_assert(offsetof(Shm, producer) == 64);
++  static_assert(offsetof(Shm, slots) == 128);
++  static_assert(sizeof(Slot) == 64 + MaxPixels * sizeof(uint16_t));
++  static_assert(sizeof(UdpPacket) == 24);
++
++}
+diff --git a/src/dxvk/meson.build b/src/dxvk/meson.build
+index 27f9bc5a3dfbcc4155d23239f2c36f657ea35385..cc6c2b8cbb815e34ef0081e9eca7459f9f88fc67 100644
+--- a/src/dxvk/meson.build
++++ b/src/dxvk/meson.build
+@@ -5,6 +5,8 @@ dxvk_shaders = files([
+   'shaders/dxvk_dummy_frag.frag',
+ 
+   'shaders/dxvk_mipgen.comp',
++  'shaders/dxvk_wivrn_depth.comp',
++  'shaders/dxvk_wivrn_depth_ms.comp',
+ 
+   'shaders/dxvk_present_frag.frag',
+   'shaders/dxvk_present_frag_blit.frag',
+@@ -52,6 +54,7 @@ dxvk_src = [
+   'dxvk_graphics.cpp',
+   'dxvk_gaze_vrs.cpp',
+   'dxvk_gaze_source.cpp',
++  'dxvk_wivrn_depth.cpp',
+   'dxvk_hang.cpp',
+   'dxvk_image.cpp',
+   'dxvk_implicit_resolve.cpp',
+diff --git a/src/dxvk/shaders/dxvk_wivrn_depth.comp b/src/dxvk/shaders/dxvk_wivrn_depth.comp
+new file mode 100644
+index 0000000000000000000000000000000000000000..96eb520a7df9e607b9e5d197e612fc73cd2bb2d0
+--- /dev/null
++++ b/src/dxvk/shaders/dxvk_wivrn_depth.comp
+@@ -0,0 +1,5 @@
++#version 460
++
++#extension GL_GOOGLE_include_directive : enable
++
++#include "dxvk_wivrn_depth.glsl"
+diff --git a/src/dxvk/shaders/dxvk_wivrn_depth.glsl b/src/dxvk/shaders/dxvk_wivrn_depth.glsl
+new file mode 100644
+index 0000000000000000000000000000000000000000..389414b7391663c261c4a5841a4981024f8b46bb
+--- /dev/null
++++ b/src/dxvk/shaders/dxvk_wivrn_depth.glsl
+@@ -0,0 +1,140 @@
++// Downsamples a stereo depth buffer for WiVRn Application SpaceWarp.
++//
++// Output: planar uint16 codes, eye 0 then eye 1, dst_w x dst_h each,
++// row 0 = top of the eye. Code = round(u * qmax) with
++// u = log2(z / near) / log2(far / near), z = linear view depth in metres
++// (wivrn::spacewarp_depth_format::d16_log_depth).
++//
++// Each invocation writes two horizontally adjacent pixels as one uint.
++// For each output pixel, up to 4x4 taps across its source footprint are
++// reduced to the closest depth, so thin foreground objects survive.
++
++#extension GL_EXT_samplerless_texture_functions : enable
++
++#define FLAG_FLIP_Y       (1u << 0)
++#define FLAG_REVERSED_Z   (1u << 1)
++#define FLAG_SIDE_BY_SIDE (1u << 2)
++#define FLAG_NEAREST      (1u << 3)
++#define FLAG_SWAP_EYES    (1u << 4)
++
++layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
++
++#ifdef WIVRN_DEPTH_MS
++layout(set = 0, binding = 0) uniform texture2DMSArray s_depth;
++#else
++layout(set = 0, binding = 0) uniform texture2DArray s_depth;
++#endif
++
++layout(set = 0, binding = 1, std430) writeonly buffer dst_t {
++  uint codes[];
++} s_dst;
++
++layout(push_constant) uniform push_t {
++  uint  src_w;
++  uint  src_h;
++  uint  dst_w;
++  uint  dst_h;
++  uint  flags;
++  uint  samples;
++  uint  qmax;
++  float near_z;
++  float far_z;
++  float inv_log_range;
++} p;
++
++
++bool reversed() {
++  return (p.flags & FLAG_REVERSED_Z) != 0u;
++}
++
++
++float closer(float a, float b) {
++  return reversed() ? max(a, b) : min(a, b);
++}
++
++
++float fetch(ivec2 pos, int layer) {
++#ifdef WIVRN_DEPTH_MS
++  float d = texelFetch(s_depth, ivec3(pos, layer), 0).r;
++
++  for (int s = 1; s < int(p.samples); s++)
++    d = closer(d, texelFetch(s_depth, ivec3(pos, layer), s).r);
++
++  return d;
++#else
++  return texelFetch(s_depth, ivec3(pos, layer), 0).r;
++#endif
++}
++
++
++uint encode(float d) {
++  float n = p.near_z;
++  float f = p.far_z;
++  float z;
++
++  // D3D projection: standard d = f (z - n) / (z (f - n)),
++  // reversed d = n (f - z) / (z (f - n)).
++  if (reversed())
++    z = d <= 0.0 ? f : (n * f) / (d * (f - n) + n);
++  else
++    z = d >= 1.0 ? f : (n * f) / (f - d * (f - n));
++
++  z = clamp(z, n, f);
++  float u = clamp(log2(z / n) * p.inv_log_range, 0.0, 1.0);
++  return uint(u * float(p.qmax) + 0.5);
++}
++
++
++uint sample_pixel(uint ix, uint iy, uint eye) {
++  // Footprint of output pixel (ix, iy) in the eye's source area
++  uint x0 = (ix * p.src_w) / p.dst_w;
++  uint x1 = max(((ix + 1u) * p.src_w) / p.dst_w, x0 + 1u);
++  uint y0 = (iy * p.src_h) / p.dst_h;
++  uint y1 = max(((iy + 1u) * p.src_h) / p.dst_h, y0 + 1u);
++
++  uint src_eye = (p.flags & FLAG_SWAP_EYES) != 0u ? 1u - eye : eye;
++  int layer = 0;
++  uint x_base = 0u;
++
++  if ((p.flags & FLAG_SIDE_BY_SIDE) != 0u)
++    x_base = src_eye * p.src_w;
++  else
++    layer = int(src_eye);
++
++  uint nx = (p.flags & FLAG_NEAREST) != 0u ? 1u : min(x1 - x0, 4u);
++  uint ny = (p.flags & FLAG_NEAREST) != 0u ? 1u : min(y1 - y0, 4u);
++
++  float d = reversed() ? 0.0 : 1.0;
++
++  for (uint ty = 0u; ty < ny; ty++) {
++    uint sy = ny == 1u ? (y0 + y1) / 2u : y0 + (ty * (y1 - y0)) / ny;
++
++    if ((p.flags & FLAG_FLIP_Y) != 0u)
++      sy = p.src_h - 1u - sy;
++
++    for (uint tx = 0u; tx < nx; tx++) {
++      uint sx = nx == 1u ? (x0 + x1) / 2u : x0 + (tx * (x1 - x0)) / nx;
++      d = closer(d, fetch(ivec2(x_base + sx, sy), layer));
++    }
++  }
++
++  return encode(d);
++}
++
++
++void main() {
++  uint pair = gl_GlobalInvocationID.x;
++  uint iy = gl_GlobalInvocationID.y;
++  uint eye = gl_GlobalInvocationID.z;
++  uint ix = pair * 2u;
++
++  if (ix >= p.dst_w || iy >= p.dst_h || eye > 1u)
++    return;
++
++  uint lo = sample_pixel(ix, iy, eye);
++  uint hi = sample_pixel(ix + 1u, iy, eye);
++
++  // dst_w is even, so a pair never crosses a row or an eye
++  uint index = (eye * p.dst_w * p.dst_h + iy * p.dst_w + ix) / 2u;
++  s_dst.codes[index] = (lo & 0xffffu) | (hi << 16u);
++}
+diff --git a/src/dxvk/shaders/dxvk_wivrn_depth_ms.comp b/src/dxvk/shaders/dxvk_wivrn_depth_ms.comp
+new file mode 100644
+index 0000000000000000000000000000000000000000..4dbbc3278d19a65f47fff40e7306e527acfece9a
+--- /dev/null
++++ b/src/dxvk/shaders/dxvk_wivrn_depth_ms.comp
+@@ -0,0 +1,6 @@
++#version 460
++
++#extension GL_GOOGLE_include_directive : enable
++
++#define WIVRN_DEPTH_MS
++#include "dxvk_wivrn_depth.glsl"

@@ -258,6 +258,15 @@ image. Keep `MID_AREA` above `FULL_AREA`. `100` means the whole eye. The circle'
 `DXVK_GAZE_R1` / `R2` still work (radius in units of the shorter eye
 dimension) and are used only when the area variables are not set.
 
+## WiVRn depth export
+
+With `DXVK_WIVRN_DEPTH=1`, the patched DXVK also sends the scene depth of the
+same pass to the WiVRn server, for WiVRn's Application SpaceWarp
+(`XR_FB_space_warp`). It is independent of gaze VRS and can be used with or
+without it. Enable `external-depth` in WiVRn's `config.json` as well. Settings,
+data path and known limits (the clip planes are not detected yet) are in
+[docs/wivrn-depth-export.md](docs/wivrn-depth-export.md).
+
 ## Build
 
 DXVK is the `dxvk` submodule, pinned at an upstream commit, plus the patch
@@ -295,6 +304,7 @@ bash scripts/build-dxvk.sh          # dist/dxvk/{d3d11,dxgi}.dll
 bash scripts/build-openxr-bridge.sh # dist/gaze/{openxr-gaze-bridge,dfrctl}
 bash scripts/test-gaze-bridge.sh    # projection, IPC, settings, map worker, simulated OpenXR, dfrctl, installer
 bash scripts/test-dxvk-e2e.sh       # the built DLLs under Wine on a real GPU, with validation layers
+bash scripts/test-wivrn-depth-e2e.sh # WiVRn depth export under Wine, against a stand-in WiVRn server
 ```
 
 `DXVK_WORK_DIR`, `DXVK_OUTPUT_DIR` and `DXVK_BUILD_JOBS` override the DXVK

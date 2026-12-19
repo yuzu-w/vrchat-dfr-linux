@@ -1,0 +1,214 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: vrchat-dfr-linux contributors
+ <vrchat-dfr-linux@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 17:33:21 +0900
+Subject: [dxvk] Hook WiVRn depth export into rendering
+
+Remember the depth buffer of scene passes, capture it when Proton's vrclient flushes on IVRCompositor::Submit, and make depth-stencil images sampleable when DXVK_WIVRN_DEPTH=1.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/d3d11/d3d11_context_imm.cpp | 10 +++++
+ src/d3d11/d3d11_context_imm.h   |  8 ++++
+ src/d3d11/d3d11_interop.cpp     |  3 ++
+ src/d3d11/d3d11_texture.cpp     |  7 ++++
+ src/dxvk/dxvk_context.cpp       | 71 +++++++++++++++++++++++++++++++++
+ src/dxvk/dxvk_context.h         | 10 +++++
+ 6 files changed, 109 insertions(+)
+
+diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
+index b21f293221fb4b8e7432fe26dbc3790dce8380cf..2b5c4b1e7ae3ccaf83394013f591416128942ba1 100644
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -1089,6 +1089,16 @@ namespace dxvk {
+   }
+ 
+ 
++  void D3D11ImmediateContext::WivrnDepthSubmit() {
++    if (!dxvkWivrnDepthEnabled())
++      return;
++
++    EmitCs([] (DxvkContext* ctx) {
++      ctx->wivrnDepthSubmit();
++    });
++  }
++
++
+   void D3D11ImmediateContext::ExecuteFlush(
+           GpuFlushType                FlushType,
+           HANDLE                      hEvent,
+diff --git a/src/d3d11/d3d11_context_imm.h b/src/d3d11/d3d11_context_imm.h
+index 61d4f80466511de4d8d46e2d9510be9b74411d23..a392f2f36ba174e6a90196d5f2e4dd50e76ec008 100644
+--- a/src/d3d11/d3d11_context_imm.h
++++ b/src/d3d11/d3d11_context_imm.h
+@@ -94,6 +94,14 @@ namespace dxvk {
+             HANDLE                      hEvent,
+             BOOL                        Synchronize);
+ 
++    /**
++     * \brief Exports scene depth to WiVRn (DXVK_WIVRN_DEPTH=1)
++     *
++     * Called when a frame is handed to the VR runtime. Must
++     * be called with the context lock held.
++     */
++    void WivrnDepthSubmit();
++
+     D3D10Multithread& GetMultithread() {
+         return m_multithread;
+     }
+diff --git a/src/d3d11/d3d11_interop.cpp b/src/d3d11/d3d11_interop.cpp
+index 86ca9d7dada09ad235e1a88be580fd0fddc599d9..9bea2fab4c8b24ab3bc13e02addb5eaf02310325 100644
+--- a/src/d3d11/d3d11_interop.cpp
++++ b/src/d3d11/d3d11_interop.cpp
+@@ -88,6 +88,9 @@ namespace dxvk {
+     auto immediateContext = m_device->GetContext();
+     auto immediateContextLock = immediateContext->LockContext();
+ 
++    // Proton's vrclient flushes on every IVRCompositor::Submit, which
++    // makes this the point where a finished frame goes to the runtime.
++    immediateContext->WivrnDepthSubmit();
+     immediateContext->ExecuteFlush(GpuFlushType::ExplicitFlush, nullptr, true);
+   }
+   
+diff --git a/src/d3d11/d3d11_texture.cpp b/src/d3d11/d3d11_texture.cpp
+index 2da6f5c57d59b2131efa81df25c9a8d7454bb657..c6023a49e73c1434f01547c154b0367714a247b0 100644
+--- a/src/d3d11/d3d11_texture.cpp
++++ b/src/d3d11/d3d11_texture.cpp
+@@ -112,6 +112,13 @@ namespace dxvk {
+                        |  VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+       imageInfo.access |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT
+                        |  VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
++
++      // WiVRn depth export samples depth buffers in a compute shader
++      if (dxvkWivrnDepthEnabled()) {
++        imageInfo.usage  |= VK_IMAGE_USAGE_SAMPLED_BIT;
++        imageInfo.stages |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
++        imageInfo.access |= VK_ACCESS_SHADER_READ_BIT;
++      }
+     }
+     
+     if (m_desc.BindFlags & D3D11_BIND_UNORDERED_ACCESS) {
+diff --git a/src/dxvk/dxvk_context.cpp b/src/dxvk/dxvk_context.cpp
+index 875d0016de3700dad4559d57a5012efc8aed3d86..ab67db5c2ca58e5f00d95e5f7eba25e55355f3a9 100644
+--- a/src/dxvk/dxvk_context.cpp
++++ b/src/dxvk/dxvk_context.cpp
+@@ -5363,6 +5363,63 @@ namespace dxvk {
+   }
+ 
+ 
++  void DxvkContext::wivrnDepthSubmit() {
++    if (!m_wivrnDepth)
++      return;
++
++    DxvkWivrnDepthCapture capture;
++
++    if (!m_wivrnDepth->beginCapture(capture))
++      return;
++
++    this->endCurrentPass(true);
++    this->invalidateState();
++
++    DxvkImageViewKey viewKey;
++    viewKey.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
++    viewKey.format = capture.image->info().format;
++    viewKey.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
++    viewKey.aspects = VK_IMAGE_ASPECT_DEPTH_BIT;
++    viewKey.mipIndex = 0u;
++    viewKey.mipCount = 1u;
++    viewKey.layerIndex = 0u;
++    viewKey.layerCount = capture.image->info().numLayers;
++
++    Rc<DxvkImageView> view = capture.image->createView(viewKey);
++
++    VkDeviceSize size = VkDeviceSize(capture.push.dstWidth)
++      * capture.push.dstHeight * 2u * sizeof(uint16_t);
++
++    small_vector<DxvkResourceAccess, 2u> accessBatch;
++    accessBatch.emplace_back(*view,
++      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT, false);
++    accessBatch.emplace_back(*capture.buffer, 0u, size,
++      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT);
++
++    syncResources(DxvkCmdBuffer::ExecBuffer, accessBatch.size(), accessBatch.data());
++
++    m_cmd->cmdBindPipeline(DxvkCmdBuffer::ExecBuffer,
++      VK_PIPELINE_BIND_POINT_COMPUTE, capture.pipeline);
++
++    std::array<DxvkDescriptorWrite, 2u> descriptors = { };
++    descriptors[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
++    descriptors[0].descriptor = view->getDescriptor();
++    descriptors[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
++    descriptors[1].buffer = capture.buffer->getSliceInfo(0u, size);
++
++    m_cmd->bindResources(DxvkCmdBuffer::ExecBuffer, capture.layout,
++      descriptors.size(), descriptors.data(), sizeof(capture.push), &capture.push);
++
++    m_cmd->cmdDispatch(DxvkCmdBuffer::ExecBuffer, capture.groupsX, capture.groupsY, 2u);
++
++    // The worker polls the buffer's use count to know when the GPU is done
++    m_cmd->track(capture.image, DxvkAccess::Read);
++    m_cmd->track(capture.buffer, DxvkAccess::Write);
++
++    m_wivrnDepth->endCapture(capture);
++  }
++
++
+   void DxvkContext::generateMipmapsCs(
+     const Rc<DxvkImageView>&        imageView) {
+     this->invalidateState();
+@@ -6552,6 +6609,20 @@ namespace dxvk {
+     if (lateClearCount)
+       std::swap(m_state.om.renderAreaLo, m_state.om.renderAreaHi);
+ 
++    // WiVRn depth export: remember the depth buffer of scene passes
++    if (unlikely(dxvkWivrnDepthEnabled()) && depthTarget.view) {
++      if (!m_wivrnDepth)
++        m_wivrnDepth = std::make_unique<DxvkWivrnDepth>(m_device.ptr());
++
++      const auto& wivrnColor = framebufferInfo.getColorTarget(0u);
++
++      m_wivrnDepth->notePass(VkExtent2D { fbSize.width, fbSize.height }, fbSize.layers,
++        wivrnColor.view ? wivrnColor.view->info().format : VK_FORMAT_UNDEFINED,
++        depthTarget.view->image(),
++        ops.depthOps.loadOpD == VK_ATTACHMENT_LOAD_OP_CLEAR,
++        ops.depthOps.clearValue.depth);
++    }
++
+     // Some hardware will not work properly if we don't trim the render area,
+     // so unconditionally use secondary command buffers on all tiler setups.
+     bool useSecondaryCmdBuffer = m_device->perfHints().preferRenderPassOps;
+diff --git a/src/dxvk/dxvk_context.h b/src/dxvk/dxvk_context.h
+index 7f412eb29e3a7b3935a2ed0fcba9d085b868aa86..23576263855a81ffd6e5e73461768df241187d05 100644
+--- a/src/dxvk/dxvk_context.h
++++ b/src/dxvk/dxvk_context.h
+@@ -7,6 +7,7 @@
+ #include "dxvk_descriptor_heap.h"
+ #include "dxvk_descriptor_worker.h"
+ #include "dxvk_gaze_vrs.h"
++#include "dxvk_wivrn_depth.h"
+ #include "dxvk_implicit_resolve.h"
+ #include "dxvk_latency.h"
+ #include "dxvk_objects.h"
+@@ -104,6 +105,14 @@ namespace dxvk {
+       const VkDebugUtilsLabelEXT*       reason,
+             uint64_t                    submissionId);
+ 
++    /**
++     * \brief Exports scene depth to WiVRn on a VR submit
++     *
++     * Captures the depth buffer of the latest scene pass, if
++     * there is a new one. Does nothing unless DXVK_WIVRN_DEPTH=1.
++     */
++    void wivrnDepthSubmit();
++
+     /**
+      * \brief Synchronizes command list with WSI
+      *
+@@ -1336,6 +1345,7 @@ namespace dxvk {
+     
+     Rc<DxvkDevice>          m_device;
+     std::unique_ptr<DxvkGazeVrs> m_gazeVrs;
++    std::unique_ptr<DxvkWivrnDepth> m_wivrnDepth;
+     DxvkGazeVrs::PrepareResult m_gazeVrsPass = DxvkGazeVrs::PrepareResult::Skip;
+     bool                    m_gazeVrsUseDrawFilter = false;
+     bool                    m_gazeVrsDrawFull = false;
