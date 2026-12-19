@@ -8,14 +8,14 @@ Downsample the stereo scene depth into WiVRn's log-encoded linear depth on the G
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- src/dxvk/dxvk_wivrn_depth.cpp             | 705 ++++++++++++++++++++++
- src/dxvk/dxvk_wivrn_depth.h               | 219 +++++++
- src/dxvk/dxvk_wivrn_depth_shm.h           | 109 ++++
- src/dxvk/meson.build                      |   3 +
- src/dxvk/shaders/dxvk_wivrn_depth.comp    |   5 +
- src/dxvk/shaders/dxvk_wivrn_depth.glsl    | 140 +++++
- src/dxvk/shaders/dxvk_wivrn_depth_ms.comp |   6 +
- 7 files changed, 1187 insertions(+)
+ src/dxvk/dxvk_wivrn_depth.cpp             | 1321 +++++++++++++++++++++
+ src/dxvk/dxvk_wivrn_depth.h               |  440 +++++++
+ src/dxvk/dxvk_wivrn_depth_shm.h           |  116 ++
+ src/dxvk/meson.build                      |    3 +
+ src/dxvk/shaders/dxvk_wivrn_depth.comp    |    5 +
+ src/dxvk/shaders/dxvk_wivrn_depth.glsl    |  140 +++
+ src/dxvk/shaders/dxvk_wivrn_depth_ms.comp |    6 +
+ 7 files changed, 2031 insertions(+)
  create mode 100644 src/dxvk/dxvk_wivrn_depth.cpp
  create mode 100644 src/dxvk/dxvk_wivrn_depth.h
  create mode 100644 src/dxvk/dxvk_wivrn_depth_shm.h
@@ -25,10 +25,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
 diff --git a/src/dxvk/dxvk_wivrn_depth.cpp b/src/dxvk/dxvk_wivrn_depth.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..b333fc21598b467338dedfd810aeb7b50b883b9f
+index 0000000000000000000000000000000000000000..7a419a3894c33f63f2b5a5cbe22c65f923b64b4b
 --- /dev/null
 +++ b/src/dxvk/dxvk_wivrn_depth.cpp
-@@ -0,0 +1,705 @@
+@@ -0,0 +1,1321 @@
 +#include "dxvk_wivrn_depth.h"
 +
 +#include "dxvk_buffer.h"
@@ -117,6 +117,9 @@ index 0000000000000000000000000000000000000000..b333fc21598b467338dedfd810aeb7b5
 +      c.farZ        = envNumber<float>("DXVK_WIVRN_DEPTH_FAR", c.farZ, 1.0f, 1.0e6f);
 +      c.nearestOnly = env::getEnvVar("DXVK_WIVRN_DEPTH_FILTER") == "nearest";
 +      c.log         = envFlag("DXVK_WIVRN_DEPTH_LOG", false);
++      c.probe       = envFlag("DXVK_WIVRN_DEPTH_PROBE", c.log);
++      c.forcePass   = envNumber<int32_t>("DXVK_WIVRN_DEPTH_FORCE_PASS", c.forcePass, -1, 63);
++      c.drawClear   = envFlag("DXVK_WIVRN_DEPTH_DRAW_CLEAR", c.drawClear);
 +
 +      if (c.farZ <= c.nearZ * 2.0f) {
 +        Logger::warn("WivrnDepth: DXVK_WIVRN_DEPTH_FAR must be well above DXVK_WIVRN_DEPTH_NEAR, using defaults");
@@ -126,7 +129,9 @@ index 0000000000000000000000000000000000000000..b333fc21598b467338dedfd810aeb7b5
 +
 +      Logger::info(str::format("WivrnDepth: enabled, shm=", c.shmPath, " udp=", c.udpPort,
 +        " fmt=", uint32_t(c.colorFormat), " near=", c.nearZ, " far=", c.farZ,
-+        " reversed=", c.reversedZ, " flip_y=", c.flipY ? 1 : 0, " swap_eyes=", c.swapEyes ? 1 : 0));
++        " reversed=", c.reversedZ, " flip_y=", c.flipY ? 1 : 0, " swap_eyes=", c.swapEyes ? 1 : 0,
++        " probe=", c.probe ? 1 : 0, " force_pass=", c.forcePass,
++        " draw_clear=", c.drawClear ? 1 : 0));
 +      return c;
 +    }
 +
@@ -169,6 +174,8 @@ index 0000000000000000000000000000000000000000..b333fc21598b467338dedfd810aeb7b5
 +
 +
 +  DxvkWivrnDepth::~DxvkWivrnDepth() {
++    releaseStagedSlot();
++
 +    { std::unique_lock lock(m_mutex);
 +      m_stop = true;
 +      m_cond.notify_all();
@@ -188,17 +195,81 @@ index 0000000000000000000000000000000000000000..b333fc21598b467338dedfd810aeb7b5
 +  }
 +
 +
++  DxvkWivrnDepth::DepthImageTrack* DxvkWivrnDepth::findOrAddTrack(const DxvkImage* depthImage) {
++    if (!depthImage)
++      return nullptr;
++
++    DepthImageTrack* freeSlot = nullptr;
++
++    for (auto& entry : m_depthTracks) {
++      if (entry.image == depthImage)
++        return &entry;
++      if (!freeSlot && entry.image == nullptr)
++        freeSlot = &entry;
++    }
++
++    if (freeSlot) {
++      *freeSlot = DepthImageTrack();
++      freeSlot->image = depthImage;
++    }
++
++    return freeSlot;
++  }
++
++
++  const DxvkWivrnDepth::DepthImageTrack* DxvkWivrnDepth::findTrack(const DxvkImage* depthImage) const {
++    if (!depthImage)
++      return nullptr;
++
++    for (const auto& entry : m_depthTracks) {
++      if (entry.image == depthImage)
++        return &entry;
++    }
++
++    return nullptr;
++  }
++
++
++  uint32_t DxvkWivrnDepth::depthWritesFor(const DxvkImage* depthImage) const {
++    const auto* track = findTrack(depthImage);
++    return track ? track->depthWrites : 0u;
++  }
++
++
++  void DxvkWivrnDepth::releaseStagedSlot() {
++    if (!m_staged.valid)
++      return;
++
++    // GPU isInUse(DxvkAccess::Write) still guards against overwriting in-flight work.
++    m_slots[m_staged.job.slot].busy.store(false, std::memory_order_release);
++    m_staged.valid = false;
++  }
++
++
++  void DxvkWivrnDepth::resetFrameState(bool snapshotPasses) {
++    if (snapshotPasses && !m_framePasses.empty())
++      m_lastFramePasses = m_framePasses;
++
++    m_framePasses.clear();
++    m_framePassCount = 0u;
++    m_activePass = ActivePass();
++    m_candidate = Candidate();
++    m_candidateArea = 0u;
++    m_candidateDepthWrites = 0u;
++    m_depthTracks.fill(DepthImageTrack());
++  }
++
++
 +  void DxvkWivrnDepth::notePass(
 +          VkExtent2D            extent,
 +          uint32_t              layers,
 +          VkFormat              colorFormat,
++          VkFormat              depthFormat,
 +    const Rc<DxvkImage>&        depthImage,
++    const DxvkImageView*        depthView,
 +          bool                  depthCleared,
 +          float                 depthClearValue) {
 +    if (m_failed || depthImage == nullptr)
-+      return;
-+
-+    if (m_config.colorFormat != VK_FORMAT_UNDEFINED && colorFormat != m_config.colorFormat)
 +      return;
 +
 +    if (extent.width < m_config.minWidth)
@@ -214,38 +285,180 @@ index 0000000000000000000000000000000000000000..b333fc21598b467338dedfd810aeb7b5
 +    if (!(depthImage->formatInfo()->aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT))
 +      return;
 +
-+    // Mirrors and other cameras can use the same format. The main camera
-+    // renders last before the submit, so keep the latest of the largest.
-+    uint64_t area = uint64_t(extent.width) * extent.height * layers;
++    if (depthCleared) {
++      if (auto* track = findOrAddTrack(depthImage.ptr())) {
++        track->reversedZ = depthClearValue < 0.5f;
++        track->hasClearHint = true;
++      }
++    }
 +
-+    if (m_candidate.dirty && area < m_candidateArea)
-+      return;
++    uint32_t passIdx = m_framePassCount++;
++    uint32_t passLogIdx = ~0u;
 +
-+    bool sameImage = m_candidate.image == depthImage;
++    if (m_config.log && m_framePasses.size() < MaxDiagPasses) {
++      passLogIdx = uint32_t(m_framePasses.size());
++      PassDiag diag;
++      diag.width = extent.width;
++      diag.height = extent.height;
++      diag.layers = layers;
++      diag.samples = uint32_t(depthImage->info().sampleCount);
++      diag.colorFormat = colorFormat;
++      diag.depthFormat = depthFormat;
++      diag.imagePtr = reinterpret_cast<uintptr_t>(depthImage.ptr());
++      diag.depthWrites = depthWritesFor(depthImage.ptr());
++      diag.cleared = depthCleared;
++      diag.clearVal = depthClearValue;
++      const auto& imgInfo = depthImage->info();
++      diag.imgWidth = imgInfo.extent.width;
++      diag.imgHeight = imgInfo.extent.height;
++      diag.imgLayers = imgInfo.numLayers;
++      diag.imgMips = imgInfo.mipLevels;
++      diag.imgUsage = uint32_t(imgInfo.usage);
++      diag.imgFlags = uint32_t(imgInfo.flags);
++      diag.imgLayout = uint32_t(imgInfo.layout);
++      if (depthView) {
++        diag.viewLayout = uint32_t(depthView->info().layout);
++        diag.viewMip = depthView->info().mipIndex;
++        diag.viewLayer = depthView->info().layerIndex;
++        diag.viewLayers = depthView->info().layerCount;
++        diag.depthWritable = (vk::getWritableAspectsForLayout(depthView->info().layout) & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u;
++      }
++      m_framePasses.push_back(diag);
++    }
 +
-+    m_candidate.image = depthImage;
-+    m_candidate.extent = extent;
-+    m_candidate.layers = layers;
-+    m_candidate.dirty = true;
-+    m_candidateArea = area;
++    bool colorMatches = m_config.colorFormat == VK_FORMAT_UNDEFINED
++      || colorFormat == m_config.colorFormat;
++
++    m_activePass.active = true;
++    m_activePass.image = depthImage;
++    m_activePass.colorMatches = colorMatches;
++    m_activePass.passIdx = passIdx;
++    m_activePass.extent = extent;
++    m_activePass.layers = layers;
++    m_activePass.colorFormat = colorFormat;
++    m_activePass.depthFormat = depthFormat;
++    m_activePass.passLogIdx = passLogIdx;
 +
 +    if (depthCleared)
-+      m_candidate.reversedZ = depthClearValue < 0.5f;
-+    else if (!sameImage)
-+      m_candidate.reversedZ = true;
++      m_activePass.reversedZ = depthClearValue < 0.5f;
++    else if (const auto* track = findTrack(depthImage.ptr()); track && track->hasClearHint)
++      m_activePass.reversedZ = track->reversedZ;
++    else
++      m_activePass.reversedZ = true;
 +  }
 +
 +
-+  bool DxvkWivrnDepth::beginCapture(DxvkWivrnDepthCapture& capture) {
-+    logStats();
++  void DxvkWivrnDepth::notePassVrs(bool attached) {
++    if (m_activePass.active && m_activePass.passLogIdx < m_framePasses.size())
++      m_framePasses[m_activePass.passLogIdx].vrs = attached ? 1 : 0;
++  }
 +
-+    if (m_failed || !m_candidate.dirty)
++
++  void DxvkWivrnDepth::noteDepthWrite(const DxvkImage* depthImage, bool tested) {
++    if (m_failed || !depthImage)
++      return;
++
++    if (auto* track = findOrAddTrack(depthImage)) {
++      track->depthWrites++;
++      track->testedWrites += tested ? 1u : 0u;
++    }
++  }
++
++
++  bool DxvkWivrnDepth::isClearDraw(const DxvkImage* depthImage) const {
++    if (m_failed || !m_config.drawClear)
 +      return false;
 +
-+    Candidate candidate = std::move(m_candidate);
-+    m_candidate = Candidate();
-+    m_candidateArea = 0u;
++    const auto* track = findTrack(depthImage);
++    return track && track->testedWrites > 0u;
++  }
 +
++
++  void DxvkWivrnDepth::noteDraw(
++          bool                  depthTest,
++          bool                  depthWrite,
++          VkCompareOp           compareOp,
++          float                 vpMinDepth,
++          float                 vpMaxDepth) {
++    if (!m_activePass.active || m_activePass.passLogIdx >= m_framePasses.size())
++      return;
++
++    auto& d = m_framePasses[m_activePass.passLogIdx];
++    d.draws++;
++    d.testDraws += depthTest ? 1u : 0u;
++    d.writeDraws += depthWrite ? 1u : 0u;
++
++    if (depthTest && depthWrite) {
++      d.testWriteDraws++;
++      d.compareOps |= 1u << (uint32_t(compareOp) & 7u);
++    }
++
++    d.vpMinLo = std::min(d.vpMinLo, vpMinDepth);
++    d.vpMinHi = std::max(d.vpMinHi, vpMinDepth);
++    d.vpMaxLo = std::min(d.vpMaxLo, vpMaxDepth);
++    d.vpMaxHi = std::max(d.vpMaxHi, vpMaxDepth);
++  }
++
++
++  void DxvkWivrnDepth::finishActivePass() {
++    if (!m_activePass.active)
++      return;
++
++    ActivePass pass = std::move(m_activePass);
++    m_activePass = ActivePass();
++
++    if (pass.passLogIdx < m_framePasses.size()) {
++      const auto* img = reinterpret_cast<const DxvkImage*>(m_framePasses[pass.passLogIdx].imagePtr);
++      m_framePasses[pass.passLogIdx].depthWrites = depthWritesFor(img);
++    }
++
++    if (m_failed || pass.image == nullptr)
++      return;
++
++    const uint32_t dw = depthWritesFor(pass.image.ptr());
++    const uint64_t area = uint64_t(pass.extent.width) * pass.extent.height * pass.layers;
++    bool promote;
++
++    if (m_config.forcePass >= 0) {
++      // Diagnostics: take exactly this pass, written or not
++      if (pass.passIdx != uint32_t(m_config.forcePass))
++        return;
++
++      promote = true;
++    } else {
++      // Never let a pass whose depth buffer has zero depth writes since its last clear
++      // overwrite a populated depth candidate.
++      if (!pass.colorMatches || dw == 0u)
++        return;
++
++      promote = !m_candidate.dirty
++      || area > m_candidateArea
++      || (area == m_candidateArea
++          && (m_candidate.image == pass.image || dw >= m_candidateDepthWrites / 4u));
++    }
++
++    if (!promote)
++      return;
++
++    bool reversedZ = pass.reversedZ;
++
++    if (const auto* track = findTrack(pass.image.ptr()); track && track->hasClearHint)
++      reversedZ = track->reversedZ;
++
++    m_candidate.image = std::move(pass.image);
++    m_candidate.extent = pass.extent;
++    m_candidate.layers = pass.layers;
++    m_candidate.colorFormat = pass.colorFormat;
++    m_candidate.depthFormat = pass.depthFormat;
++    m_candidate.reversedZ = reversedZ;
++    m_candidate.dirty = true;
++    m_candidate.passIdx = pass.passIdx;
++    m_candidateArea = area;
++    m_candidateDepthWrites = dw;
++  }
++
++
++  bool DxvkWivrnDepth::prepareCaptureFromCandidate(DxvkWivrnDepthCapture& capture) {
 +    if (!m_shm && !openShm())
 +      return false;
 +
@@ -258,7 +471,7 @@ index 0000000000000000000000000000000000000000..b333fc21598b467338dedfd810aeb7b5
 +      return false;
 +    }
 +
-+    if (!(candidate.image->info().usage & VK_IMAGE_USAGE_SAMPLED_BIT)) {
++    if (!(m_candidate.image->info().usage & VK_IMAGE_USAGE_SAMPLED_BIT)) {
 +      Logger::err("WivrnDepth: depth buffer cannot be sampled, disabling depth export");
 +      m_failed = true;
 +      return false;
@@ -279,11 +492,13 @@ index 0000000000000000000000000000000000000000..b333fc21598b467338dedfd810aeb7b5
 +      wivrn_depth::MinPrecision, wivrn_depth::MaxPrecision);
 +
 +    // Find a free readback slot. A slot stays busy until the worker
-+    // has published or dropped its contents.
++    // has published or dropped its contents, and after a timeout its
++    // buffer may still be in flight on the GPU.
 +    uint32_t slotIndex = SlotCount;
 +
 +    for (uint32_t i = 0u; i < SlotCount; i++) {
-+      if (!m_slots[i].busy.load(std::memory_order_acquire)) {
++      if (!m_slots[i].busy.load(std::memory_order_acquire)
++       && (!m_slots[i].buffer || !m_slots[i].buffer->isInUse(DxvkAccess::Write))) {
 +        slotIndex = i;
 +        break;
 +      }
@@ -302,9 +517,9 @@ index 0000000000000000000000000000000000000000..b333fc21598b467338dedfd810aeb7b5
 +      return false;
 +    }
 +
-+    bool sideBySide = candidate.layers == 1u;
-+    bool reversed = m_config.reversedZ < 0 ? candidate.reversedZ : m_config.reversedZ > 0;
-+    VkSampleCountFlagBits samples = candidate.image->info().sampleCount;
++    bool sideBySide = m_candidate.layers == 1u;
++    bool reversed = m_config.reversedZ < 0 ? m_candidate.reversedZ : m_config.reversedZ > 0;
++    VkSampleCountFlagBits samples = m_candidate.image->info().sampleCount;
 +
 +    uint32_t flags = 0u;
 +
@@ -320,12 +535,12 @@ index 0000000000000000000000000000000000000000..b333fc21598b467338dedfd810aeb7b5
 +      flags |= WivrnDepthSwapEyes;
 +
 +    capture.slot = slotIndex;
-+    capture.image = std::move(candidate.image);
++    capture.image = m_candidate.image;
 +    capture.buffer = slot.buffer;
 +    capture.layout = m_layout;
 +    capture.pipeline = samples == VK_SAMPLE_COUNT_1_BIT ? m_pipelineSs : m_pipelineMs;
-+    capture.push.srcWidth = sideBySide ? candidate.extent.width / 2u : candidate.extent.width;
-+    capture.push.srcHeight = candidate.extent.height;
++    capture.push.srcWidth = sideBySide ? m_candidate.extent.width / 2u : m_candidate.extent.width;
++    capture.push.srcHeight = m_candidate.extent.height;
 +    capture.push.dstWidth = dstW;
 +    capture.push.dstHeight = dstH;
 +    capture.push.flags = flags;
@@ -336,13 +551,32 @@ index 0000000000000000000000000000000000000000..b333fc21598b467338dedfd810aeb7b5
 +    capture.push.invLogRange = 1.0f / std::log2(m_config.farZ / m_config.nearZ);
 +    capture.groupsX = (dstW / 2u + 7u) / 8u;
 +    capture.groupsY = (dstH + 7u) / 8u;
++    capture.area = m_candidateArea;
++    capture.depthWrites = m_candidateDepthWrites;
++    capture.width = m_candidate.extent.width;
++    capture.height = m_candidate.extent.height;
++    capture.layers = m_candidate.layers;
++    capture.samples = uint32_t(samples);
++    capture.colorFormat = m_candidate.colorFormat;
++    capture.depthFormat = m_candidate.depthFormat;
++    capture.reversedZ = reversed;
++    capture.probeBuffer = nullptr;
++    capture.probeWidth = 0u;
++
++    // Transfer ops cannot read multisampled images
++    if (m_config.probe && slot.probe != nullptr && samples == VK_SAMPLE_COUNT_1_BIT) {
++      uint32_t h = m_candidate.extent.height;
++      capture.probeBuffer = slot.probe;
++      capture.probeWidth = std::min(m_candidate.extent.width, ProbeMaxWidth);
++      capture.probeRows = {{ h / 4u, h / 2u, (3u * h) / 4u }};
++    }
 +
 +    slot.busy.store(true, std::memory_order_release);
 +    return true;
 +  }
 +
 +
-+  void DxvkWivrnDepth::endCapture(DxvkWivrnDepthCapture& capture) {
++  DxvkWivrnDepth::Job DxvkWivrnDepth::makeJob(const DxvkWivrnDepthCapture& capture) const {
 +    Job job;
 +    job.slot = capture.slot;
 +    job.width = uint16_t(capture.push.dstWidth);
@@ -351,7 +585,11 @@ index 0000000000000000000000000000000000000000..b333fc21598b467338dedfd810aeb7b5
 +    job.flags = wivrn_depth::SlotFlagValid;
 +    job.nearZ = capture.push.nearZ;
 +    job.farZ = capture.push.farZ;
-+    job.echoedServerFrame = __atomic_load_n(&m_shm->server.serverFrameId, __ATOMIC_ACQUIRE);
++    job.echoedServerFrame = m_shm ? __atomic_load_n(&m_shm->server.serverFrameId, __ATOMIC_ACQUIRE) : 0u;
++    job.appDisplayTimeNs = m_shm ? __atomic_load_n(&m_shm->server.appDisplayTimeNs, __ATOMIC_ACQUIRE) : 0;
++    job.qmax = capture.push.qmax;
++    job.probeWidth = capture.probeBuffer != nullptr ? capture.probeWidth : 0u;
++    job.probeRowCount = capture.probeBuffer != nullptr ? uint32_t(capture.probeRows.size()) : 0u;
 +    job.recorded = std::chrono::steady_clock::now();
 +
 +    if (capture.push.flags & WivrnDepthReversedZ)
@@ -359,6 +597,177 @@ index 0000000000000000000000000000000000000000..b333fc21598b467338dedfd810aeb7b5
 +    if (!(capture.push.flags & WivrnDepthSideBySide))
 +      job.flags |= wivrn_depth::SlotFlagStereoSpi;
 +
++    return job;
++  }
++
++
++  bool DxvkWivrnDepth::beginPreClearCapture(
++    const Rc<DxvkImage>&          clearingImage,
++          DxvkWivrnDepthCapture&  capture) {
++    finishActivePass();
++
++    if (m_failed || !m_candidate.dirty || m_candidate.image != clearingImage)
++      return false;
++
++    const uint32_t dw = depthWritesFor(clearingImage.ptr());
++
++    if (dw == 0u && m_config.forcePass < 0)
++      return false;
++
++    m_candidateDepthWrites = dw;
++
++    if (m_staged.valid) {
++      bool beatsStaged = m_candidateArea > m_staged.area
++        || (m_candidateArea == m_staged.area && dw >= m_staged.depthWrites / 4u);
++
++      if (!beatsStaged)
++        return false;
++    }
++
++    return prepareCaptureFromCandidate(capture);
++  }
++
++
++  void DxvkWivrnDepth::stagePreClearCapture(DxvkWivrnDepthCapture& capture) {
++    releaseStagedSlot();
++
++    m_staged.valid = true;
++    m_staged.job = makeJob(capture);
++    m_staged.area = capture.area;
++    m_staged.depthWrites = capture.depthWrites;
++    m_staged.width = capture.width;
++    m_staged.height = capture.height;
++    m_staged.layers = capture.layers;
++    m_staged.samples = capture.samples;
++    m_staged.colorFormat = capture.colorFormat;
++    m_staged.depthFormat = capture.depthFormat;
++    m_staged.reversedZ = capture.reversedZ;
++  }
++
++
++  void DxvkWivrnDepth::onDepthCleared(
++    const DxvkImage*              depthImage,
++          bool                    hasClearVal,
++          float                   clearVal) {
++    if (!depthImage)
++      return;
++
++    if (auto* track = findOrAddTrack(depthImage)) {
++      track->depthWrites = 0u;
++      track->testedWrites = 0u;
++      if (hasClearVal) {
++        track->reversedZ = clearVal < 0.5f;
++        track->hasClearHint = true;
++      }
++    }
++
++    if (m_candidate.dirty && m_candidate.image.ptr() == depthImage) {
++      m_candidate.dirty = false;
++      m_candidate.image = nullptr;
++      m_candidateArea = 0u;
++      m_candidateDepthWrites = 0u;
++    }
++  }
++
++
++  bool DxvkWivrnDepth::beginCapture(DxvkWivrnDepthCapture& capture) {
++    finishActivePass();
++    logStats();
++
++    if (m_failed) {
++      releaseStagedSlot();
++      resetFrameState(false);
++      return false;
++    }
++
++    m_candidateDepthWrites = m_candidate.dirty ? depthWritesFor(m_candidate.image.ptr()) : 0u;
++
++    const bool candidateUsable = m_candidate.dirty
++      && (m_candidateDepthWrites > 0u || m_config.forcePass >= 0);
++    const bool candidateWins = candidateUsable
++      && (!m_staged.valid
++          || m_candidateArea > m_staged.area
++          || (m_candidateArea == m_staged.area && m_candidateDepthWrites >= m_staged.depthWrites / 4u));
++
++    if (candidateWins) {
++      if (!prepareCaptureFromCandidate(capture)) {
++        // Keep a valid staged capture if the live one could not grab a slot.
++        if (m_staged.valid) {
++          m_staged.job.recorded = std::chrono::steady_clock::now();
++          if (m_shm) {
++            m_staged.job.echoedServerFrame = __atomic_load_n(&m_shm->server.serverFrameId, __ATOMIC_ACQUIRE);
++            m_staged.job.appDisplayTimeNs = __atomic_load_n(&m_shm->server.appDisplayTimeNs, __ATOMIC_ACQUIRE);
++          }
++
++          m_lastChosen = {
++            true, m_staged.width, m_staged.height, m_staged.layers, m_staged.samples,
++            m_staged.colorFormat, m_staged.depthFormat, m_staged.reversedZ,
++            m_staged.depthWrites, "pre_clear"
++          };
++
++          Job job = m_staged.job;
++          m_staged.valid = false;
++          m_statCaptured++;
++          m_statPreClear++;
++          resetFrameState(true);
++
++          { std::unique_lock lock(m_mutex);
++            m_jobs.push_back(job);
++            m_cond.notify_one();
++          }
++          return false;
++        }
++
++        resetFrameState(false);
++        return false;
++      }
++
++      releaseStagedSlot();
++      m_lastChosen = {
++        true, capture.width, capture.height, capture.layers, capture.samples,
++        capture.colorFormat, capture.depthFormat, capture.reversedZ,
++        capture.depthWrites, "submit",
++        m_candidate.passIdx, reinterpret_cast<uintptr_t>(m_candidate.image.ptr())
++      };
++      m_statSubmit++;
++      resetFrameState(true);
++      return true;
++    }
++
++    if (m_staged.valid) {
++      m_staged.job.recorded = std::chrono::steady_clock::now();
++      if (m_shm) {
++        m_staged.job.echoedServerFrame = __atomic_load_n(&m_shm->server.serverFrameId, __ATOMIC_ACQUIRE);
++        m_staged.job.appDisplayTimeNs = __atomic_load_n(&m_shm->server.appDisplayTimeNs, __ATOMIC_ACQUIRE);
++      }
++
++      m_lastChosen = {
++        true, m_staged.width, m_staged.height, m_staged.layers, m_staged.samples,
++        m_staged.colorFormat, m_staged.depthFormat, m_staged.reversedZ,
++        m_staged.depthWrites, "pre_clear"
++      };
++
++      Job job = m_staged.job;
++      m_staged.valid = false;
++      m_statCaptured++;
++      m_statPreClear++;
++      resetFrameState(true);
++
++      { std::unique_lock lock(m_mutex);
++        m_jobs.push_back(job);
++        m_cond.notify_one();
++      }
++      return false;
++    }
++
++    // Second-eye Submit has no new passes; preserve the first eye's pass snapshot.
++    resetFrameState(!m_framePasses.empty());
++    return false;
++  }
++
++
++  void DxvkWivrnDepth::endCapture(DxvkWivrnDepthCapture& capture) {
++    Job job = makeJob(capture);
 +    m_statCaptured++;
 +
 +    std::unique_lock lock(m_mutex);
@@ -463,6 +872,28 @@ index 0000000000000000000000000000000000000000..b333fc21598b467338dedfd810aeb7b5
 +
 +
 +  bool DxvkWivrnDepth::ensureSlot(ReadbackSlot& slot, VkDeviceSize size) {
++    if (m_config.probe && slot.probe == nullptr) {
++      DxvkBufferCreateInfo probeInfo = { };
++      probeInfo.size = VkDeviceSize(ProbeMaxWidth) * 3u * sizeof(float);
++      probeInfo.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
++      probeInfo.stages = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT;
++      probeInfo.access = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT;
++      probeInfo.debugName = "WiVRn depth probe";
++
++      try {
++        slot.probe = m_device->createBuffer(probeInfo,
++          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
++
++        if (!slot.probe->mapPtr(0))
++          slot.probe = nullptr;
++      } catch (const DxvkError&) {
++        slot.probe = nullptr;
++      }
++
++      if (slot.probe == nullptr)
++        Logger::warn("WivrnDepth: cannot allocate the depth probe buffer");
++    }
++
 +    if (slot.buffer != nullptr && slot.size >= size)
 +      return true;
 +
@@ -537,8 +968,13 @@ index 0000000000000000000000000000000000000000..b333fc21598b467338dedfd810aeb7b5
 +        std::this_thread::sleep_for(std::chrono::microseconds(250));
 +      }
 +
-+      if (done)
++      if (done && slot.probe != nullptr && slot.probe->isInUse(DxvkAccess::Write))
++        done = false;
++
++      if (done) {
++        summarize(job);
 +        publish(job);
++      }
 +      else
 +        m_statDropped++;
 +
@@ -552,6 +988,55 @@ index 0000000000000000000000000000000000000000..b333fc21598b467338dedfd810aeb7b5
 +      m_slots[job.slot].busy.store(false, std::memory_order_release);
 +
 +    m_jobs.clear();
++  }
++
++
++  void DxvkWivrnDepth::summarize(const Job& job) {
++    if (!m_config.log)
++      return;
++
++    const auto& slot = m_slots[job.slot];
++    auto codes = reinterpret_cast<const uint16_t*>(slot.buffer->mapPtr(0));
++    uint32_t count = uint32_t(job.width) * job.height * 2u;
++    uint32_t lo = 0xffffu, hi = 0u, nonMax = 0u;
++
++    for (uint32_t i = 0u; i < count; i++) {
++      uint32_t c = codes[i];
++      lo = std::min(lo, c);
++      hi = std::max(hi, c);
++      nonMax += c != job.qmax ? 1u : 0u;
++    }
++
++    m_dbgCodeMin.store(lo);
++    m_dbgCodeMax.store(hi);
++    m_dbgCodeNonMax.store(nonMax);
++    m_dbgCodeCount.store(count);
++
++    if (job.probeRowCount && slot.probe != nullptr) {
++      auto raw = reinterpret_cast<const float*>(slot.probe->mapPtr(0));
++      uint32_t n = job.probeWidth * job.probeRowCount;
++      float dmin = 1.0e30f, dmax = -1.0e30f;
++      uint32_t nonZero = 0u, one = 0u;
++
++      for (uint32_t i = 0u; i < n; i++) {
++        float d = raw[i];
++        dmin = std::min(dmin, d);
++        dmax = std::max(dmax, d);
++        nonZero += d != 0.0f ? 1u : 0u;
++        one += d == 1.0f ? 1u : 0u;
++      }
++
++      uint32_t minBits, maxBits;
++      std::memcpy(&minBits, &dmin, sizeof(minBits));
++      std::memcpy(&maxBits, &dmax, sizeof(maxBits));
++      m_dbgProbeCount.store(n);
++      m_dbgProbeNonZero.store(nonZero);
++      m_dbgProbeOne.store(one);
++      m_dbgProbeMinBits.store(minBits);
++      m_dbgProbeMaxBits.store(maxBits);
++    } else {
++      m_dbgProbeCount.store(0u);
++    }
 +  }
 +
 +
@@ -575,9 +1060,11 @@ index 0000000000000000000000000000000000000000..b333fc21598b467338dedfd810aeb7b5
 +
 +    std::memcpy(dst.pixels, m_slots[job.slot].buffer->mapPtr(0), payloadBytes);
 +
-+    dst.hdr.flags = job.flags;
++    // Wine's clock is not CLOCK_MONOTONIC (the UDP ping times the frame): the timestamp field
++    // carries the application frame's display time instead, read from the server at Submit
++    dst.hdr.flags = job.flags | (job.appDisplayTimeNs != 0 ? uint32_t(wivrn_depth::SlotFlagAppDisplayTime) : 0u);
 +    dst.hdr.frameSeq = frameSeq;
-+    dst.hdr.producerTimestampNs = 0; // Wine's clock is not CLOCK_MONOTONIC, the UDP ping times the frame
++    dst.hdr.producerTimestampNs = job.appDisplayTimeNs;
 +    dst.hdr.echoedServerFrame = job.echoedServerFrame;
 +    dst.hdr.width = job.width;
 +    dst.hdr.height = job.height;
@@ -698,6 +1185,116 @@ index 0000000000000000000000000000000000000000..b333fc21598b467338dedfd810aeb7b5
 +  }
 +
 +
++  void DxvkWivrnDepth::writeStatusFile(
++          uint32_t captured,
++          uint32_t published,
++          uint32_t preClear,
++          uint32_t submit,
++          uint32_t dropped,
++          uint32_t noSlot,
++          uint32_t inactive,
++          double   avgMs,
++          double   maxMs) {
++#ifdef _WIN32
++    std::string text = str::format(
++      "shm=", m_shm ? "open" : "closed", "\n",
++      "captured=", captured, "\n",
++      "published=", published, "\n",
++      "pre_clear=", preClear, "\n",
++      "draw_clear=", m_statDrawClear, "\n",
++      "submit=", submit, "\n",
++      "dropped=", dropped, "\n",
++      "no_slot=", noSlot, "\n",
++      "inactive=", inactive, "\n",
++      "latency_ms_avg=", avgMs, "\n",
++      "latency_ms_max=", maxMs, "\n");
++
++    if (m_lastChosen.valid) {
++      text += str::format(
++        "chosen=", m_lastChosen.width, "x", m_lastChosen.height,
++        " layers=", m_lastChosen.layers,
++        " samples=", m_lastChosen.samples,
++        " fmt=", uint32_t(m_lastChosen.colorFormat),
++        " dfmt=", uint32_t(m_lastChosen.depthFormat),
++        " reversed=", m_lastChosen.reversedZ ? 1 : 0,
++        " dw=", m_lastChosen.depthWrites,
++        " via=", m_lastChosen.via,
++        " pass=", int32_t(m_lastChosen.passIdx),
++        " img=", m_lastChosen.imagePtr, "\n");
++    } else {
++      text += "chosen=none\n";
++    }
++
++    { uint32_t probeN = m_dbgProbeCount.load();
++      uint32_t minBits = m_dbgProbeMinBits.load(), maxBits = m_dbgProbeMaxBits.load();
++      float dmin, dmax;
++      std::memcpy(&dmin, &minBits, sizeof(dmin));
++      std::memcpy(&dmax, &maxBits, sizeof(dmax));
++
++      text += str::format(
++        "codes: n=", m_dbgCodeCount.load(),
++        " min=", m_dbgCodeMin.load(),
++        " max=", m_dbgCodeMax.load(),
++        " non_qmax=", m_dbgCodeNonMax.load(), "\n");
++
++      if (probeN) {
++        text += str::format(
++          "probe: n=", probeN,
++          " nonzero=", m_dbgProbeNonZero.load(),
++          " one=", m_dbgProbeOne.load(),
++          " dmin=", dmin, " dmax=", dmax, "\n");
++      } else {
++        text += "probe: none\n";
++      }
++
++      text += str::format("force_pass=", m_config.forcePass, "\n");
++    }
++
++    text += str::format("last_frame_passes=", m_lastFramePasses.size(), "\n");
++
++    for (size_t i = 0; i < m_lastFramePasses.size(); i++) {
++      const auto& p = m_lastFramePasses[i];
++      text += str::format(
++        "pass[", i, "]=", p.width, "x", p.height,
++        " layers=", p.layers,
++        " samples=", p.samples,
++        " fmt=", uint32_t(p.colorFormat),
++        " dfmt=", uint32_t(p.depthFormat),
++        " img=", p.imagePtr,
++        " dw=", p.depthWrites,
++        " cleared=", p.cleared ? 1 : 0,
++        " cval=", p.clearVal,
++        " vrs=", p.vrs,
++        " ie=", p.imgWidth, "x", p.imgHeight, "x", p.imgLayers, "m", p.imgMips,
++        " iu=0x", std::hex, p.imgUsage, " if=0x", p.imgFlags, std::dec,
++        " il=", p.imgLayout,
++        " vl=", p.viewLayout,
++        " vmip=", p.viewMip,
++        " vlayer=", p.viewLayer, "+", p.viewLayers,
++        " dwr=", p.depthWritable ? 1 : 0,
++        " draws=", p.draws,
++        " t=", p.testDraws,
++        " w=", p.writeDraws,
++        " tw=", p.testWriteDraws,
++        " ops=0x", std::hex, p.compareOps, std::dec,
++        " vpmin=[", p.vpMinLo, ",", p.vpMinHi, "]",
++        " vpmax=[", p.vpMaxLo, ",", p.vpMaxHi, "]\n");
++    }
++
++    const std::string statusPath = m_config.shmPath + ".status";
++    HANDLE file = CreateFileA(statusPath.c_str(), GENERIC_WRITE,
++      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++      nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
++
++    if (file != INVALID_HANDLE_VALUE) {
++      DWORD written = 0u;
++      WriteFile(file, text.data(), DWORD(text.size()), &written, nullptr);
++      CloseHandle(file);
++    }
++#endif
++  }
++
++
 +  void DxvkWivrnDepth::logStats() {
 +    uint32_t published = m_statPublished.load();
 +
@@ -711,6 +1308,21 @@ index 0000000000000000000000000000000000000000..b333fc21598b467338dedfd810aeb7b5
 +
 +    auto now = std::chrono::steady_clock::now();
 +
++    if (now >= m_nextStatus) {
++      if (m_nextStatus != std::chrono::steady_clock::time_point()) {
++        uint32_t pubSnap = m_statPublished.load();
++        uint64_t sumSnap = m_statLatencySumUs.load();
++        uint32_t maxSnap = m_statLatencyMaxUs.load();
++        double avgMs = pubSnap ? double(sumSnap) / pubSnap / 1000.0 : 0.0;
++        double maxMs = double(maxSnap) / 1000.0;
++
++        writeStatusFile(
++          m_statCaptured.load(), pubSnap, m_statPreClear, m_statSubmit,
++          m_statDropped.load(), m_statNoSlot, m_statInactive, avgMs, maxMs);
++      }
++      m_nextStatus = now + std::chrono::seconds(1);
++    }
++
 +    if (now < m_nextLog)
 +      return;
 +
@@ -721,11 +1333,15 @@ index 0000000000000000000000000000000000000000..b333fc21598b467338dedfd810aeb7b5
 +
 +      Logger::info(str::format("WivrnDepth: 5 s: captured=", m_statCaptured.exchange(0u),
 +        " published=", count,
++        " pre_clear=", m_statPreClear,
++        " submit=", m_statSubmit,
 +        " latency_ms(avg/max)=", count ? double(sumUs) / count / 1000.0 : 0.0, "/", double(maxUs) / 1000.0,
 +        " dropped=", m_statDropped.exchange(0u),
 +        " no_slot=", m_statNoSlot,
 +        " server_inactive=", m_statInactive,
 +        " shm=", m_shm ? "open" : "closed"));
++      m_statPreClear = 0u;
++      m_statSubmit = 0u;
 +      m_statNoSlot = 0u;
 +      m_statInactive = 0u;
 +    }
@@ -736,21 +1352,21 @@ index 0000000000000000000000000000000000000000..b333fc21598b467338dedfd810aeb7b5
 +}
 diff --git a/src/dxvk/dxvk_wivrn_depth.h b/src/dxvk/dxvk_wivrn_depth.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..6be0ee903dbe5d371a5a2031c924fc0b4933554c
+index 0000000000000000000000000000000000000000..645b735de3d0c048d7ba59d166a2ebf112d437b6
 --- /dev/null
 +++ b/src/dxvk/dxvk_wivrn_depth.h
-@@ -0,0 +1,219 @@
+@@ -0,0 +1,440 @@
 +#pragma once
 +
 +// Depth export for WiVRn Application SpaceWarp.
 +//
 +// The scene pass that gaze VRS already identifies (RGBA16F, side-by-side or
-+// two layers) also carries the stereo depth buffer. When the game hands a
-+// frame to the VR runtime (Proton's vrclient calls the interop
-+// FlushRenderingCommands on every Submit), the last such depth buffer is
-+// downsampled on the GPU into a host-visible buffer, converted to WiVRn's
-+// log-encoded linear depth, and a worker thread copies it into WiVRn's
-+// "WVD1" shared memory ring once the GPU is done, then sends a "WVDP" ping.
++// two layers) also carries the stereo depth buffer. To survive VRChat/Unity
++// clearing or discarding depth for overlay/UI passes before IVRCompositor::Submit,
++// DXVK tracks depth writes per depth image, promotes only passes with depth writes,
++// captures the best scene candidate right before it is cleared or discarded, and
++// commits either a live Submit-time candidate or the staged pre-clear capture when
++// Proton's vrclient calls FlushRenderingCommands().
 +//
 +// Everything is off unless DXVK_WIVRN_DEPTH=1.
 +
@@ -760,6 +1376,7 @@ index 0000000000000000000000000000000000000000..6be0ee903dbe5d371a5a2031c924fc0b
 +#include <cstdint>
 +#include <deque>
 +#include <string>
++#include <vector>
 +
 +#include "dxvk_include.h"
 +#include "dxvk_wivrn_depth_shm.h"
@@ -771,6 +1388,7 @@ index 0000000000000000000000000000000000000000..6be0ee903dbe5d371a5a2031c924fc0b
 +  class DxvkBuffer;
 +  class DxvkDevice;
 +  class DxvkImage;
++  class DxvkImageView;
 +  class DxvkPipelineLayout;
 +
 +  /**
@@ -789,6 +1407,17 @@ index 0000000000000000000000000000000000000000..6be0ee903dbe5d371a5a2031c924fc0b
 +    float       farZ        = 1000.0f;
 +    bool        nearestOnly = false;
 +    bool        log         = false;
++    // Diagnostics (default on with DXVK_WIVRN_DEPTH_LOG=1): copy three raw
++    // depth rows with a transfer op next to the shader, to tell an empty
++    // depth buffer from a shader/descriptor problem.
++    bool        probe       = false;
++    // Diagnostics: capture the depth image of the N-th stereo pass of each
++    // frame (index as in .status), ignoring the color filter. -1 = off.
++    int32_t     forcePass   = -1;
++    // Treat a draw with depth test ALWAYS + depth write after depth-tested
++    // writes as a depth clear (Unity clears single-pass stereo depth with
++    // a fullscreen draw), capturing the depth before it.
++    bool        drawClear   = true;
 +  };
 +
 +  const DxvkWivrnDepthConfig& dxvkWivrnDepthConfig();
@@ -835,6 +1464,18 @@ index 0000000000000000000000000000000000000000..6be0ee903dbe5d371a5a2031c924fc0b
 +    DxvkWivrnDepthPushData    push = { };
 +    uint32_t                  groupsX = 0u;
 +    uint32_t                  groupsY = 0u;
++    uint64_t                  area = 0u;
++    uint32_t                  depthWrites = 0u;
++    uint32_t                  width = 0u;
++    uint32_t                  height = 0u;
++    uint32_t                  layers = 0u;
++    uint32_t                  samples = 0u;
++    VkFormat                  colorFormat = VK_FORMAT_UNDEFINED;
++    VkFormat                  depthFormat = VK_FORMAT_UNDEFINED;
++    bool                      reversedZ = true;
++    Rc<DxvkBuffer>            probeBuffer;
++    uint32_t                  probeWidth = 0u;
++    std::array<uint32_t, 3>   probeRows = { };
 +  };
 +
 +  class DxvkWivrnDepth {
@@ -845,7 +1486,7 @@ index 0000000000000000000000000000000000000000..6be0ee903dbe5d371a5a2031c924fc0b
 +    ~DxvkWivrnDepth();
 +
 +    /**
-+     * \brief Notes a render pass as a depth source candidate
++     * \brief Notes a render pass as active (and diagnostic candidate)
 +     *
 +     * Called from the CS thread when a render pass begins.
 +     */
@@ -853,36 +1494,153 @@ index 0000000000000000000000000000000000000000..6be0ee903dbe5d371a5a2031c924fc0b
 +            VkExtent2D            extent,
 +            uint32_t              layers,
 +            VkFormat              colorFormat,
++            VkFormat              depthFormat,
 +      const Rc<DxvkImage>&        depthImage,
++      const DxvkImageView*        depthView,
 +            bool                  depthCleared,
 +            float                 depthClearValue);
 +
 +    /**
-+     * \brief Prepares a capture of the latest candidate
++     * \brief Notes whether gaze VRS attached a shading rate image to the active pass
++     */
++    void notePassVrs(bool attached);
++
++    /**
++     * \brief Records a draw with depth writes enabled against the bound depth image
++     */
++    void noteDepthWrite(const DxvkImage* depthImage, bool tested);
++
++    /**
++     * \brief Checks whether a depth test ALWAYS + write draw acts as a depth clear
++     */
++    bool isClearDraw(const DxvkImage* depthImage) const;
++
++    /**
++     * \brief Counts a draw that was treated as a depth clear
++     */
++    void noteDrawClear() { m_statDrawClear++; }
++
++    /**
++     * \brief Diagnostics: records the depth state of a draw in the active pass
++     */
++    void noteDraw(
++            bool                  depthTest,
++            bool                  depthWrite,
++            VkCompareOp           compareOp,
++            float                 vpMinDepth,
++            float                 vpMaxDepth);
++
++    /**
++     * \brief Closes the active pass and promotes it to candidate if it wrote depth
++     */
++    void finishActivePass();
++
++    /**
++     * \brief Prepares a capture right before a candidate depth image is cleared/discarded
++     */
++    bool beginPreClearCapture(
++      const Rc<DxvkImage>&        clearingImage,
++            DxvkWivrnDepthCapture& capture);
++
++    /**
++     * \brief Saves a dispatched pre-clear capture to commit on VR submit
++     */
++    void stagePreClearCapture(DxvkWivrnDepthCapture& capture);
++
++    /**
++     * \brief Updates tracking state after a depth clear or discard
++     */
++    void onDepthCleared(
++      const DxvkImage*            depthImage,
++            bool                  hasClearVal,
++            float                 clearVal);
++
++    /**
++     * \brief Prepares a Submit-time capture, or commits a staged pre-clear capture
 +     *
-+     * Called from the CS thread on a VR submit. Returns \c false if
-+     * there is nothing new to capture, WiVRn is not listening, or no
-+     * readback slot is free.
++     * Called from the CS thread on a VR submit. Returns \c true if the caller
++     * should dispatch a new capture and then call \c endCapture().
 +     */
 +    bool beginCapture(DxvkWivrnDepthCapture& capture);
 +
 +    /**
-+     * \brief Hands a recorded capture to the worker
++     * \brief Hands a recorded Submit-time capture to the worker
 +     */
 +    void endCapture(DxvkWivrnDepthCapture& capture);
 +
 +  private:
 +
++    struct DepthImageTrack {
++      const DxvkImage* image = nullptr;
++      uint32_t         depthWrites = 0u;
++      uint32_t         testedWrites = 0u;   // depth test on, compare op not ALWAYS
++      bool             reversedZ = true;
++      bool             hasClearHint = false;
++    };
++
++    struct PassDiag {
++      uint32_t         width = 0u;
++      uint32_t         height = 0u;
++      uint32_t         layers = 0u;
++      uint32_t         samples = 0u;
++      VkFormat         colorFormat = VK_FORMAT_UNDEFINED;
++      VkFormat         depthFormat = VK_FORMAT_UNDEFINED;
++      uintptr_t        imagePtr = 0u;
++      uint32_t         depthWrites = 0u;
++      bool             cleared = false;
++      float            clearVal = 0.0f;
++      // Diagnostics
++      uint32_t         imgWidth = 0u;
++      uint32_t         imgHeight = 0u;
++      uint32_t         imgLayers = 0u;
++      uint32_t         imgMips = 0u;
++      uint32_t         imgUsage = 0u;
++      uint32_t         imgFlags = 0u;
++      uint32_t         imgLayout = 0u;
++      uint32_t         viewLayout = 0u;
++      uint32_t         viewMip = 0u;
++      uint32_t         viewLayer = 0u;
++      uint32_t         viewLayers = 0u;
++      bool             depthWritable = false;
++      int32_t          vrs = -1;
++      uint32_t         draws = 0u;
++      uint32_t         testDraws = 0u;
++      uint32_t         writeDraws = 0u;
++      uint32_t         testWriteDraws = 0u;
++      uint32_t         compareOps = 0u;     // bit per VkCompareOp of test+write draws
++      float            vpMinLo = 1.0e30f;
++      float            vpMinHi = -1.0e30f;
++      float            vpMaxLo = 1.0e30f;
++      float            vpMaxHi = -1.0e30f;
++    };
++
++    struct ActivePass {
++      bool          active = false;
++      Rc<DxvkImage> image;
++      VkExtent2D    extent = { };
++      uint32_t      layers = 0u;
++      VkFormat      colorFormat = VK_FORMAT_UNDEFINED;
++      VkFormat      depthFormat = VK_FORMAT_UNDEFINED;
++      bool          reversedZ = true;
++      bool          colorMatches = false;
++      uint32_t      passIdx = ~0u;
++      uint32_t      passLogIdx = ~0u;
++    };
++
 +    struct Candidate {
 +      Rc<DxvkImage> image;
 +      VkExtent2D    extent = { };
 +      uint32_t      layers = 0u;
++      VkFormat      colorFormat = VK_FORMAT_UNDEFINED;
++      VkFormat      depthFormat = VK_FORMAT_UNDEFINED;
 +      bool          reversedZ = true;
 +      bool          dirty = false;
++      uint32_t      passIdx = ~0u;
 +    };
 +
 +    struct ReadbackSlot {
 +      Rc<DxvkBuffer>        buffer;
++      Rc<DxvkBuffer>        probe;
 +      VkDeviceSize          size = 0u;
 +      std::atomic<bool>     busy = { false };
 +    };
@@ -896,16 +1654,60 @@ index 0000000000000000000000000000000000000000..6be0ee903dbe5d371a5a2031c924fc0b
 +      float    nearZ = 0.0f;
 +      float    farZ = 0.0f;
 +      uint64_t echoedServerFrame = 0u;
++      int64_t  appDisplayTimeNs = 0;
++      uint32_t qmax = 0u;
++      uint32_t probeWidth = 0u;
++      uint32_t probeRowCount = 0u;
 +      std::chrono::steady_clock::time_point recorded;
 +    };
 +
++    struct StagedCapture {
++      bool     valid = false;
++      Job      job;
++      uint64_t area = 0u;
++      uint32_t depthWrites = 0u;
++      uint32_t width = 0u;
++      uint32_t height = 0u;
++      uint32_t layers = 0u;
++      uint32_t samples = 0u;
++      VkFormat colorFormat = VK_FORMAT_UNDEFINED;
++      VkFormat depthFormat = VK_FORMAT_UNDEFINED;
++      bool     reversedZ = true;
++    };
++
++    struct ChosenInfo {
++      bool        valid = false;
++      uint32_t    width = 0u;
++      uint32_t    height = 0u;
++      uint32_t    layers = 0u;
++      uint32_t    samples = 0u;
++      VkFormat    colorFormat = VK_FORMAT_UNDEFINED;
++      VkFormat    depthFormat = VK_FORMAT_UNDEFINED;
++      bool        reversedZ = true;
++      uint32_t    depthWrites = 0u;
++      const char* via = "none";
++      uint32_t    passIdx = ~0u;
++      uintptr_t   imagePtr = 0u;
++    };
++
 +    static constexpr uint32_t SlotCount = 3u;
++    static constexpr uint32_t MaxTrackedDepthImages = 16u;
++    static constexpr uint32_t MaxDiagPasses = 24u;
++    static constexpr uint32_t ProbeMaxWidth = 16384u;
 +
 +    DxvkDevice*               m_device;
 +    const DxvkWivrnDepthConfig& m_config;
 +
++    std::array<DepthImageTrack, MaxTrackedDepthImages> m_depthTracks;
++    ActivePass                m_activePass;
 +    Candidate                 m_candidate;
 +    uint64_t                  m_candidateArea = 0u;
++    uint32_t                  m_candidateDepthWrites = 0u;
++    StagedCapture             m_staged;
++
++    std::vector<PassDiag>     m_framePasses;
++    std::vector<PassDiag>     m_lastFramePasses;
++    ChosenInfo                m_lastChosen;
 +
 +    // Shared memory, opened lazily on the CS thread, used by the worker
 +    void*                     m_file = nullptr;
@@ -932,21 +1734,46 @@ index 0000000000000000000000000000000000000000..6be0ee903dbe5d371a5a2031c924fc0b
 +    uintptr_t                 m_socket = ~uintptr_t(0u);
 +    void*                     m_sendto = nullptr;
 +
-+    // Statistics, logged every 5 s with DXVK_WIVRN_DEPTH_LOG=1
++    // Statistics, logged every 5 s (and .status every 1 s) with DXVK_WIVRN_DEPTH_LOG=1
 +    std::atomic<uint32_t>     m_statCaptured = { 0u };
 +    std::atomic<uint32_t>     m_statPublished = { 0u };
 +    std::atomic<uint32_t>     m_statDropped = { 0u };
 +    std::atomic<uint64_t>     m_statLatencySumUs = { 0u };   // recorded -> published
 +    std::atomic<uint32_t>     m_statLatencyMaxUs = { 0u };
++    uint32_t                  m_statPreClear = 0u;
++    uint32_t                  m_statSubmit = 0u;
 +    uint32_t                  m_statNoSlot = 0u;
 +    uint32_t                  m_statInactive = 0u;
++    uint32_t                  m_framePassCount = 0u;
++    uint32_t                  m_statDrawClear = 0u;
++
++    // Diagnostics of the last published frame (worker thread writes)
++    std::atomic<uint32_t>     m_dbgCodeMin = { 0u };
++    std::atomic<uint32_t>     m_dbgCodeMax = { 0u };
++    std::atomic<uint32_t>     m_dbgCodeNonMax = { 0u };
++    std::atomic<uint32_t>     m_dbgCodeCount = { 0u };
++    std::atomic<uint32_t>     m_dbgProbeCount = { 0u };
++    std::atomic<uint32_t>     m_dbgProbeNonZero = { 0u };
++    std::atomic<uint32_t>     m_dbgProbeOne = { 0u };
++    std::atomic<uint32_t>     m_dbgProbeMinBits = { 0u };
++    std::atomic<uint32_t>     m_dbgProbeMaxBits = { 0u };
 +    std::chrono::steady_clock::time_point m_nextLog = { };
++    std::chrono::steady_clock::time_point m_nextStatus = { };
 +    bool                      m_loggedFirst = false;
++
++    DepthImageTrack* findOrAddTrack(const DxvkImage* depthImage);
++    const DepthImageTrack* findTrack(const DxvkImage* depthImage) const;
++    uint32_t depthWritesFor(const DxvkImage* depthImage) const;
++    bool prepareCaptureFromCandidate(DxvkWivrnDepthCapture& capture);
++    Job makeJob(const DxvkWivrnDepthCapture& capture) const;
++    void releaseStagedSlot();
++    void resetFrameState(bool snapshotPasses);
 +
 +    bool openShm();
 +    void closeShm();
 +    bool createPipelines();
 +    bool ensureSlot(ReadbackSlot& slot, VkDeviceSize size);
++    void summarize(const Job& job);
 +
 +    void runWorker();
 +    void publish(const Job& job);
@@ -955,16 +1782,26 @@ index 0000000000000000000000000000000000000000..6be0ee903dbe5d371a5a2031c924fc0b
 +    void closeUdp();
 +
 +    void logStats();
++    void writeStatusFile(
++            uint32_t captured,
++            uint32_t published,
++            uint32_t preClear,
++            uint32_t submit,
++            uint32_t dropped,
++            uint32_t noSlot,
++            uint32_t inactive,
++            double   avgMs,
++            double   maxMs);
 +
 +  };
 +
 +}
 diff --git a/src/dxvk/dxvk_wivrn_depth_shm.h b/src/dxvk/dxvk_wivrn_depth_shm.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..dda04f08cbfa2667d9b44cddc69ec7d709bb5c73
+index 0000000000000000000000000000000000000000..ad6a967d8b58555437ed7607e9fc9aa655c7bbe5
 --- /dev/null
 +++ b/src/dxvk/dxvk_wivrn_depth_shm.h
-@@ -0,0 +1,109 @@
+@@ -0,0 +1,116 @@
 +#pragma once
 +
 +// WiVRn external depth ABI ("WVD1" shared memory ring + "WVDP" UDP ping).
@@ -998,6 +1835,8 @@ index 0000000000000000000000000000000000000000..dda04f08cbfa2667d9b44cddc69ec7d7
 +    SlotFlagInfiniteFar   = 1u << 2,
 +    SlotFlagDiscontinuity = 1u << 3,
 +    SlotFlagStereoSpi     = 1u << 4,
++    // producerTimestampNs holds the echoed ServerControl::appDisplayTimeNs
++    SlotFlagAppDisplayTime = 1u << 5,
 +  };
 +
 +  // Written only by the WiVRn server
@@ -1015,7 +1854,11 @@ index 0000000000000000000000000000000000000000..dda04f08cbfa2667d9b44cddc69ec7d7
 +    uint64_t serverFrameId;
 +    int64_t  serverMonotonicNs;
 +    uint32_t serverPid;
-+    uint32_t reserved1[5];
++    uint32_t reserved1;
++    // Predicted display time of the application's newest frame (written at xrWaitFrame),
++    // echoed in the slot of the depth captured for that frame. 0 for older servers.
++    int64_t  appDisplayTimeNs;
++    uint32_t reserved2[2];
 +  };
 +
 +  // Written only by the producer
@@ -1066,6 +1909,7 @@ index 0000000000000000000000000000000000000000..dda04f08cbfa2667d9b44cddc69ec7d7
 +  };
 +
 +  static_assert(sizeof(ServerControl) == 64);
++  static_assert(offsetof(ServerControl, appDisplayTimeNs) == 48);
 +  static_assert(sizeof(ProducerHeader) == 64);
 +  static_assert(sizeof(SlotHeader) == 64);
 +  static_assert(offsetof(Shm, producer) == 64);

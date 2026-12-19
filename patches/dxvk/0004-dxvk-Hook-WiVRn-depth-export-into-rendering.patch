@@ -8,13 +8,13 @@ Remember the depth buffer of scene passes, capture it when Proton's vrclient flu
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- src/d3d11/d3d11_context_imm.cpp | 10 +++++
- src/d3d11/d3d11_context_imm.h   |  8 ++++
- src/d3d11/d3d11_interop.cpp     |  3 ++
- src/d3d11/d3d11_texture.cpp     |  7 ++++
- src/dxvk/dxvk_context.cpp       | 71 +++++++++++++++++++++++++++++++++
- src/dxvk/dxvk_context.h         | 10 +++++
- 6 files changed, 109 insertions(+)
+ src/d3d11/d3d11_context_imm.cpp |  10 +++
+ src/d3d11/d3d11_context_imm.h   |   8 ++
+ src/d3d11/d3d11_interop.cpp     |   3 +
+ src/d3d11/d3d11_texture.cpp     |   7 ++
+ src/dxvk/dxvk_context.cpp       | 153 ++++++++++++++++++++++++++++++++
+ src/dxvk/dxvk_context.h         |  15 ++++
+ 6 files changed, 196 insertions(+)
 
 diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
 index b21f293221fb4b8e7432fe26dbc3790dce8380cf..2b5c4b1e7ae3ccaf83394013f591416128942ba1 100644
@@ -89,24 +89,62 @@ index 2da6f5c57d59b2131efa81df25c9a8d7454bb657..c6023a49e73c1434f01547c154b03677
      
      if (m_desc.BindFlags & D3D11_BIND_UNORDERED_ACCESS) {
 diff --git a/src/dxvk/dxvk_context.cpp b/src/dxvk/dxvk_context.cpp
-index 875d0016de3700dad4559d57a5012efc8aed3d86..ab67db5c2ca58e5f00d95e5f7eba25e55355f3a9 100644
+index 875d0016de3700dad4559d57a5012efc8aed3d86..0559fa2146ea40fd07dde03779c36447844b7ee6 100644
 --- a/src/dxvk/dxvk_context.cpp
 +++ b/src/dxvk/dxvk_context.cpp
-@@ -5363,6 +5363,63 @@ namespace dxvk {
+@@ -378,6 +378,9 @@ namespace dxvk {
+       return;
+     }
+ 
++    if (unlikely(m_wivrnDepth && ((clearAspects | discardAspects) & VK_IMAGE_ASPECT_DEPTH_BIT) && attachment.view))
++      this->wivrnDepthBeforeClear(attachment.view->image(), (clearAspects & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u, clearValue.depthStencil.depth);
++
+     // Check whether the render target view is an attachment
+     // of the current framebuffer and is included entirely.
+     // If not, we need to create a temporary framebuffer.
+@@ -432,6 +435,9 @@ namespace dxvk {
+           VkExtent3D            extent,
+           VkImageAspectFlags    aspect,
+           VkClearValue          value) {
++    if (unlikely(m_wivrnDepth && (aspect & VK_IMAGE_ASPECT_DEPTH_BIT) && imageView))
++      this->wivrnDepthBeforeClear(imageView->image(), true, value.depthStencil.depth);
++
+     const VkImageUsageFlags viewUsage = imageView->info().usage;
+ 
+     if (aspect & VK_IMAGE_ASPECT_COLOR_BIT) {
+@@ -845,6 +851,9 @@ namespace dxvk {
+     if (!(imageUsage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)))
+       return;
+ 
++    if (unlikely(m_wivrnDepth && (image->formatInfo()->aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT)))
++      this->wivrnDepthBeforeClear(image, false, 0.0f);
++
+     // Perform store op optimization on bound render targets
+     VkImageSubresourceRange subresource = { };
+     subresource.aspectMask = image->formatInfo()->aspectMask;
+@@ -5363,6 +5372,101 @@ namespace dxvk {
    }
  
  
-+  void DxvkContext::wivrnDepthSubmit() {
-+    if (!m_wivrnDepth)
-+      return;
-+
-+    DxvkWivrnDepthCapture capture;
-+
-+    if (!m_wivrnDepth->beginCapture(capture))
-+      return;
-+
++  void DxvkContext::wivrnDepthDispatch(DxvkWivrnDepthCapture& capture) {
 +    this->endCurrentPass(true);
 +    this->invalidateState();
++
++    // Diagnostics: copy raw depth rows with a transfer op, independent of
++    // the shader, its view and its descriptor
++    if (capture.probeBuffer != nullptr && capture.probeWidth) {
++      VkImageSubresourceLayers probeLayers = { VK_IMAGE_ASPECT_DEPTH_BIT, 0u, 0u, 1u };
++      VkDeviceSize rowBytes = VkDeviceSize(capture.probeWidth) * sizeof(float);
++
++      for (uint32_t r = 0u; r < capture.probeRows.size(); r++) {
++        this->copyImageToBufferHw(capture.probeBuffer, rowBytes * r, 0u, 0u,
++          capture.image, probeLayers,
++          VkOffset3D { 0, int32_t(capture.probeRows[r]), 0 },
++          VkExtent3D { capture.probeWidth, 1u, 1u });
++      }
++
++      m_cmd->track(capture.probeBuffer, DxvkAccess::Write);
++    }
 +
 +    DxvkImageViewKey viewKey;
 +    viewKey.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
@@ -148,7 +186,37 @@ index 875d0016de3700dad4559d57a5012efc8aed3d86..ab67db5c2ca58e5f00d95e5f7eba25e5
 +    // The worker polls the buffer's use count to know when the GPU is done
 +    m_cmd->track(capture.image, DxvkAccess::Read);
 +    m_cmd->track(capture.buffer, DxvkAccess::Write);
++  }
 +
++
++  void DxvkContext::wivrnDepthBeforeClear(
++    const Rc<DxvkImage>&          image,
++          bool                    hasClearVal,
++          float                   clearVal) {
++    if (!m_wivrnDepth || !image)
++      return;
++
++    DxvkWivrnDepthCapture capture;
++
++    if (m_wivrnDepth->beginPreClearCapture(image, capture)) {
++      this->wivrnDepthDispatch(capture);
++      m_wivrnDepth->stagePreClearCapture(capture);
++    }
++
++    m_wivrnDepth->onDepthCleared(image.ptr(), hasClearVal, clearVal);
++  }
++
++
++  void DxvkContext::wivrnDepthSubmit() {
++    if (!m_wivrnDepth)
++      return;
++
++    DxvkWivrnDepthCapture capture;
++
++    if (!m_wivrnDepth->beginCapture(capture))
++      return;
++
++    this->wivrnDepthDispatch(capture);
 +    m_wivrnDepth->endCapture(capture);
 +  }
 +
@@ -156,7 +224,7 @@ index 875d0016de3700dad4559d57a5012efc8aed3d86..ab67db5c2ca58e5f00d95e5f7eba25e5
    void DxvkContext::generateMipmapsCs(
      const Rc<DxvkImageView>&        imageView) {
      this->invalidateState();
-@@ -6552,6 +6609,20 @@ namespace dxvk {
+@@ -6552,6 +6656,22 @@ namespace dxvk {
      if (lateClearCount)
        std::swap(m_state.om.renderAreaLo, m_state.om.renderAreaHi);
  
@@ -169,7 +237,9 @@ index 875d0016de3700dad4559d57a5012efc8aed3d86..ab67db5c2ca58e5f00d95e5f7eba25e5
 +
 +      m_wivrnDepth->notePass(VkExtent2D { fbSize.width, fbSize.height }, fbSize.layers,
 +        wivrnColor.view ? wivrnColor.view->info().format : VK_FORMAT_UNDEFINED,
++        depthTarget.view->info().format,
 +        depthTarget.view->image(),
++        depthTarget.view.ptr(),
 +        ops.depthOps.loadOpD == VK_ATTACHMENT_LOAD_OP_CLEAR,
 +        ops.depthOps.clearValue.depth);
 +    }
@@ -177,8 +247,69 @@ index 875d0016de3700dad4559d57a5012efc8aed3d86..ab67db5c2ca58e5f00d95e5f7eba25e5
      // Some hardware will not work properly if we don't trim the render area,
      // so unconditionally use secondary command buffers on all tiler setups.
      bool useSecondaryCmdBuffer = m_device->perfHints().preferRenderPassOps;
+@@ -6617,6 +6737,9 @@ namespace dxvk {
+         m_gazeVrsDrawFull = startFull;
+       }
+ 
++      if (unlikely(m_wivrnDepth))
++        m_wivrnDepth->notePassVrs(m_gazeVrsPass == DxvkGazeVrs::PrepareResult::Attach);
++
+       m_cmd->cmdBeginRendering(DxvkCmdBuffer::ExecBuffer, &renderingInfo);
+     }
+ 
+@@ -6707,6 +6830,9 @@ namespace dxvk {
+ 
+     // Emit render target barriers
+     releaseRenderTargets();
++
++    if (unlikely(m_wivrnDepth))
++      m_wivrnDepth->finishActivePass();
+   }
+   
+   
+@@ -8403,6 +8529,21 @@ namespace dxvk {
+   
+   template<bool Indexed, bool Indirect, bool Resolve>
+   bool DxvkContext::commitGraphicsState() {
++    // WiVRn depth export: Unity clears single-pass stereo depth with a
++    // fullscreen depth test ALWAYS draw; capture the scene depth before it.
++    // Done first, since the capture ends the render pass and dirties state.
++    if (unlikely(m_wivrnDepth)) {
++      const auto& wivrnDsv = m_state.om.renderTargets.depth.view;
++      const auto& wivrnDs = m_state.dyn.depthStencilState;
++
++      if (wivrnDsv && wivrnDs.depthTest() && wivrnDs.depthWrite()
++       && wivrnDs.depthCompareOp() == VK_COMPARE_OP_ALWAYS
++       && m_wivrnDepth->isClearDraw(wivrnDsv->image())) {
++        m_wivrnDepth->noteDrawClear();
++        this->wivrnDepthBeforeClear(wivrnDsv->image(), false, 0.0f);
++      }
++    }
++
+     if (m_flags.test(DxvkContextFlag::GpDirtyPipeline)) {
+       if (unlikely(!this->updateGraphicsPipeline()))
+         return false;
+@@ -8563,6 +8704,18 @@ namespace dxvk {
+ 
+     if (unlikely(m_gazeVrsPass != DxvkGazeVrs::PrepareResult::Skip && m_gazeVrsUseDrawFilter))
+       this->updateGazeVrsDrawRate();
++
++    if (unlikely(m_wivrnDepth && m_state.om.framebufferInfo.getDepthTarget().view
++              && m_state.dyn.depthStencilState.depthWrite()))
++      m_wivrnDepth->noteDepthWrite(m_state.om.framebufferInfo.getDepthTarget().view->image(),
++        m_state.dyn.depthStencilState.depthTest()
++          && m_state.dyn.depthStencilState.depthCompareOp() != VK_COMPARE_OP_ALWAYS);
++
++    if (unlikely(m_wivrnDepth && m_state.om.framebufferInfo.getDepthTarget().view)) {
++      const auto& ds = m_state.dyn.depthStencilState;
++      const auto& vp = m_state.vp.viewports[0];
++      m_wivrnDepth->noteDraw(ds.depthTest(), ds.depthWrite(), ds.depthCompareOp(), vp.minDepth, vp.maxDepth);
++    }
+     
+     if (m_flags.all(DxvkContextFlag::GpHasPushData, DxvkContextFlag::DirtyPushData))
+       this->updatePushData<VK_PIPELINE_BIND_POINT_GRAPHICS>();
 diff --git a/src/dxvk/dxvk_context.h b/src/dxvk/dxvk_context.h
-index 7f412eb29e3a7b3935a2ed0fcba9d085b868aa86..23576263855a81ffd6e5e73461768df241187d05 100644
+index 7f412eb29e3a7b3935a2ed0fcba9d085b868aa86..544cddd6ce37370109ded7bebe92bb95169d39f9 100644
 --- a/src/dxvk/dxvk_context.h
 +++ b/src/dxvk/dxvk_context.h
 @@ -7,6 +7,7 @@
@@ -212,3 +343,15 @@ index 7f412eb29e3a7b3935a2ed0fcba9d085b868aa86..23576263855a81ffd6e5e73461768df2
      DxvkGazeVrs::PrepareResult m_gazeVrsPass = DxvkGazeVrs::PrepareResult::Skip;
      bool                    m_gazeVrsUseDrawFilter = false;
      bool                    m_gazeVrsDrawFull = false;
+@@ -1790,6 +1800,11 @@ namespace dxvk {
+ 
+     void updateDynamicState();
+     void updateGazeVrsDrawRate();
++    void wivrnDepthDispatch(DxvkWivrnDepthCapture& capture);
++    void wivrnDepthBeforeClear(
++      const Rc<DxvkImage>&          image,
++            bool                    hasClearVal,
++            float                   clearVal);
+ 
+     template<VkPipelineBindPoint BindPoint>
+     void updatePushData();

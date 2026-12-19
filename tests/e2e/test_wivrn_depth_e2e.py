@@ -31,7 +31,9 @@ SLOTS_OFFSET = 128
 SHM_SIZE = SLOTS_OFFSET + NUM_SLOTS * SLOT_STRIDE
 UDP_MAGIC = 0x50445657
 
-SERVER_CTRL_FMT = "<IIIIHHBBBBQqI5I"
+SERVER_CTRL_FMT = "<IIIIHHBBBBQqIIq2I"
+SLOT_FLAG_APP_DISPLAY_TIME = 1 << 5
+APP_T0 = 7_000_000_000_000
 SLOT_HDR_FMT = "<IIQqQHHBBH2f2fII"
 UDP_FMT = "<IHHQq"
 
@@ -49,13 +51,15 @@ class Server:
         self.fd = os.open(path, os.O_RDWR)
         self.mm = mmap.mmap(self.fd, SHM_SIZE)
         struct.pack_into(SERVER_CTRL_FMT, self.mm, 0, SHM_MAGIC, SHM_VERSION, SHM_SIZE, 1,
-                         width, height, 1, precision, 2, 0, 1, 0, os.getpid(), 0, 0, 0, 0, 0)
+                         width, height, 1, precision, 2, 0, 1, 0, os.getpid(), 0, 0, 0, 0)
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind(("127.0.0.1", port))
         self.sock.setblocking(False)
         self.pings: list[tuple[int, int]] = []
 
     def set_frame(self, frame_id: int) -> None:
+        # Application display time, echoed by the producer (slot_flag_app_display_time)
+        struct.pack_into("<q", self.mm, 48, app_time(frame_id))
         struct.pack_into("<Q", self.mm, 24, frame_id)
 
     def drain_pings(self) -> None:
@@ -91,6 +95,10 @@ class Server:
         self.mm.close()
         os.close(self.fd)
         self.sock.close()
+
+
+def app_time(frame_id: int) -> int:
+    return APP_T0 + frame_id * 1000
 
 
 def decode(code: int, qmax: int, near: float, far: float) -> float:
@@ -176,6 +184,7 @@ def run_case(args, name: str, samples: int, reversed_z: bool, flip_y: bool) -> b
     # Wine can take a while to start in a fresh prefix
     deadline = time.monotonic() + args.seconds + 120
     frame_id = 1
+    untagged = bad_tags = 0
     while proc.poll() is None and time.monotonic() < deadline:
         frame_id += 1
         server.set_frame(frame_id)
@@ -184,6 +193,11 @@ def run_case(args, name: str, samples: int, reversed_z: bool, flip_y: bool) -> b
         if latest and latest[0] != seen_seq:
             seen_seq = latest[0]
             frames += 1
+            hdr = latest[1]
+            if not hdr[1] & SLOT_FLAG_APP_DISPLAY_TIME:
+                untagged += 1
+            elif hdr[3] - app_time(hdr[4]) not in (-1000, 0, 1000):
+                bad_tags += 1
             if checked is None and frames >= 5:
                 checked = check_frame(latest[1], latest[2], flip_y, reversed_z)
         time.sleep(0.002)
@@ -206,6 +220,10 @@ def run_case(args, name: str, samples: int, reversed_z: bool, flip_y: bool) -> b
     # Two flushes per probe frame must give one depth frame
     if probe_frames and frames > probe_frames + 2:
         errors.append(f"{frames} depth frames for {probe_frames} probe frames: flushes are not deduplicated")
+    if untagged:
+        errors.append(f"{untagged} depth frames without the application display time")
+    if bad_tags:
+        errors.append(f"{bad_tags} depth frames echo a display time that does not match their server frame")
     if not server.pings:
         errors.append("no UDP ping received")
     elif server.pings[-1][1] < seen_seq:
