@@ -4,17 +4,15 @@ From: vrchat-dfr-linux contributors
 Date: Sat, 19 Dec 2026 17:33:21 +0900
 Subject: [dxvk] Hook WiVRn depth export into rendering
 
-Remember the depth buffer of scene passes, capture it when Proton's vrclient flushes on IVRCompositor::Submit, and make depth-stencil images sampleable when DXVK_WIVRN_DEPTH=1.
-
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Remember the depth buffer of scene passes, observe reused VS constant buffers on depth-tested draws for stereo camera pose and auto clip-plane export, capture scene depth before clear/discard or when Proton's vrclient flushes on IVRCompositor::Submit, and make depth-stencil images sampleable when DXVK_WIVRN_DEPTH=1.
 ---
- src/d3d11/d3d11_context_imm.cpp |  10 +++
+ src/d3d11/d3d11_context_imm.cpp |  10 ++
  src/d3d11/d3d11_context_imm.h   |   8 ++
  src/d3d11/d3d11_interop.cpp     |   3 +
  src/d3d11/d3d11_texture.cpp     |   7 ++
- src/dxvk/dxvk_context.cpp       | 153 ++++++++++++++++++++++++++++++++
- src/dxvk/dxvk_context.h         |  15 ++++
- 6 files changed, 196 insertions(+)
+ src/dxvk/dxvk_context.cpp       | 193 ++++++++++++++++++++++++++++++++
+ src/dxvk/dxvk_context.h         |  16 +++
+ 6 files changed, 237 insertions(+)
 
 diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
 index b21f293221fb4b8e7432fe26dbc3790dce8380cf..2b5c4b1e7ae3ccaf83394013f591416128942ba1 100644
@@ -89,7 +87,7 @@ index 2da6f5c57d59b2131efa81df25c9a8d7454bb657..c6023a49e73c1434f01547c154b03677
      
      if (m_desc.BindFlags & D3D11_BIND_UNORDERED_ACCESS) {
 diff --git a/src/dxvk/dxvk_context.cpp b/src/dxvk/dxvk_context.cpp
-index 875d0016de3700dad4559d57a5012efc8aed3d86..0559fa2146ea40fd07dde03779c36447844b7ee6 100644
+index 875d0016de3700dad4559d57a5012efc8aed3d86..123aae2c9711f134c7d88f1cc7d202dd2091e3f9 100644
 --- a/src/dxvk/dxvk_context.cpp
 +++ b/src/dxvk/dxvk_context.cpp
 @@ -378,6 +378,9 @@ namespace dxvk {
@@ -122,7 +120,7 @@ index 875d0016de3700dad4559d57a5012efc8aed3d86..0559fa2146ea40fd07dde03779c36447
      // Perform store op optimization on bound render targets
      VkImageSubresourceRange subresource = { };
      subresource.aspectMask = image->formatInfo()->aspectMask;
-@@ -5363,6 +5372,101 @@ namespace dxvk {
+@@ -5363,6 +5372,135 @@ namespace dxvk {
    }
  
  
@@ -189,6 +187,40 @@ index 875d0016de3700dad4559d57a5012efc8aed3d86..0559fa2146ea40fd07dde03779c36447
 +  }
 +
 +
++  void DxvkContext::wivrnDepthObserveVsCbs() {
++    if (!m_wivrnDepth || !m_state.gp.pipeline)
++      return;
++
++    const auto* layout = m_state.gp.pipeline->getLayout();
++    auto range = layout->getReadOnlyResourcesForStage(VK_SHADER_STAGE_VERTEX_BIT);
++
++    std::array<DxvkWivrnDepth::VsCbSliceRef, 16u> refs;
++    uint32_t refCount = 0u;
++
++    for (uint32_t j = 0u; j < range.bindingCount && refCount < refs.size(); j++) {
++      const auto& binding = range.bindings[j];
++
++      if (!binding.isUniformBuffer())
++        continue;
++
++      uint32_t slot = binding.getResourceIndex();
++      const auto& slice = m_uniformBuffers[slot];
++
++      if (!slice.defined() || slice.length() < 64u)
++        continue;
++
++      auto storage = slice.buffer()->storage();
++      if (!storage || !storage->mapPtr())
++        continue;
++
++      refs[refCount++] = { slice.buffer().ptr(), std::move(storage), slice.offset(), slice.length(), slot };
++    }
++
++    if (refCount)
++      m_wivrnDepth->observeVsCbs(refs.data(), refCount, m_state.vp.viewports[0]);
++  }
++
++
 +  void DxvkContext::wivrnDepthBeforeClear(
 +    const Rc<DxvkImage>&          image,
 +          bool                    hasClearVal,
@@ -224,7 +256,7 @@ index 875d0016de3700dad4559d57a5012efc8aed3d86..0559fa2146ea40fd07dde03779c36447
    void DxvkContext::generateMipmapsCs(
      const Rc<DxvkImageView>&        imageView) {
      this->invalidateState();
-@@ -6552,6 +6656,22 @@ namespace dxvk {
+@@ -6552,6 +6690,22 @@ namespace dxvk {
      if (lateClearCount)
        std::swap(m_state.om.renderAreaLo, m_state.om.renderAreaHi);
  
@@ -247,7 +279,7 @@ index 875d0016de3700dad4559d57a5012efc8aed3d86..0559fa2146ea40fd07dde03779c36447
      // Some hardware will not work properly if we don't trim the render area,
      // so unconditionally use secondary command buffers on all tiler setups.
      bool useSecondaryCmdBuffer = m_device->perfHints().preferRenderPassOps;
-@@ -6617,6 +6737,9 @@ namespace dxvk {
+@@ -6617,6 +6771,9 @@ namespace dxvk {
          m_gazeVrsDrawFull = startFull;
        }
  
@@ -257,7 +289,7 @@ index 875d0016de3700dad4559d57a5012efc8aed3d86..0559fa2146ea40fd07dde03779c36447
        m_cmd->cmdBeginRendering(DxvkCmdBuffer::ExecBuffer, &renderingInfo);
      }
  
-@@ -6707,6 +6830,9 @@ namespace dxvk {
+@@ -6707,6 +6864,9 @@ namespace dxvk {
  
      // Emit render target barriers
      releaseRenderTargets();
@@ -267,7 +299,7 @@ index 875d0016de3700dad4559d57a5012efc8aed3d86..0559fa2146ea40fd07dde03779c36447
    }
    
    
-@@ -8403,6 +8529,21 @@ namespace dxvk {
+@@ -8403,6 +8563,21 @@ namespace dxvk {
    
    template<bool Indexed, bool Indirect, bool Resolve>
    bool DxvkContext::commitGraphicsState() {
@@ -289,7 +321,7 @@ index 875d0016de3700dad4559d57a5012efc8aed3d86..0559fa2146ea40fd07dde03779c36447
      if (m_flags.test(DxvkContextFlag::GpDirtyPipeline)) {
        if (unlikely(!this->updateGraphicsPipeline()))
          return false;
-@@ -8563,6 +8704,18 @@ namespace dxvk {
+@@ -8563,6 +8738,24 @@ namespace dxvk {
  
      if (unlikely(m_gazeVrsPass != DxvkGazeVrs::PrepareResult::Skip && m_gazeVrsUseDrawFilter))
        this->updateGazeVrsDrawRate();
@@ -305,11 +337,17 @@ index 875d0016de3700dad4559d57a5012efc8aed3d86..0559fa2146ea40fd07dde03779c36447
 +      const auto& vp = m_state.vp.viewports[0];
 +      m_wivrnDepth->noteDraw(ds.depthTest(), ds.depthWrite(), ds.depthCompareOp(), vp.minDepth, vp.maxDepth);
 +    }
++
++    if (unlikely(m_wivrnDepth && m_wivrnDepth->wantsVsCbObservation())) {
++      const auto& ds = m_state.dyn.depthStencilState;
++      if (ds.depthTest() && ds.depthCompareOp() != VK_COMPARE_OP_ALWAYS)
++        this->wivrnDepthObserveVsCbs();
++    }
      
      if (m_flags.all(DxvkContextFlag::GpHasPushData, DxvkContextFlag::DirtyPushData))
        this->updatePushData<VK_PIPELINE_BIND_POINT_GRAPHICS>();
 diff --git a/src/dxvk/dxvk_context.h b/src/dxvk/dxvk_context.h
-index 7f412eb29e3a7b3935a2ed0fcba9d085b868aa86..544cddd6ce37370109ded7bebe92bb95169d39f9 100644
+index 7f412eb29e3a7b3935a2ed0fcba9d085b868aa86..2ad50dddb1406acb6b990ccff7b8fd708ab52084 100644
 --- a/src/dxvk/dxvk_context.h
 +++ b/src/dxvk/dxvk_context.h
 @@ -7,6 +7,7 @@
@@ -343,11 +381,12 @@ index 7f412eb29e3a7b3935a2ed0fcba9d085b868aa86..544cddd6ce37370109ded7bebe92bb95
      DxvkGazeVrs::PrepareResult m_gazeVrsPass = DxvkGazeVrs::PrepareResult::Skip;
      bool                    m_gazeVrsUseDrawFilter = false;
      bool                    m_gazeVrsDrawFull = false;
-@@ -1790,6 +1800,11 @@ namespace dxvk {
+@@ -1790,6 +1800,12 @@ namespace dxvk {
  
      void updateDynamicState();
      void updateGazeVrsDrawRate();
 +    void wivrnDepthDispatch(DxvkWivrnDepthCapture& capture);
++    void wivrnDepthObserveVsCbs();
 +    void wivrnDepthBeforeClear(
 +      const Rc<DxvkImage>&          image,
 +            bool                    hasClearVal,

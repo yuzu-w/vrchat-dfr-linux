@@ -1,0 +1,199 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: vrchat-dfr-linux contributors <vrchat-dfr-linux@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 01:31:00 +0900
+Subject: [dxvk] Add opt-in tracking for separated avatar copies
+
+Preserve the tracked draw when a second identical submesh appears far
+away. Require matching vertex data and a unique consistent winner in
+both eyes. Fall back to the existing suppression on ambiguity. Do not
+replay a distant survivor against the vanished instance.
+
+Disabled by default. Enable with DXVK_WIVRN_AVATAR_MV_CLONE_HISTORY=1.
+
+---
+diff --git a/src/dxvk/dxvk_wivrn_avatar_mv.cpp b/src/dxvk/dxvk_wivrn_avatar_mv.cpp
+index 04a54ce..1a5e5c2 100644
+--- a/src/dxvk/dxvk_wivrn_avatar_mv.cpp
++++ b/src/dxvk/dxvk_wivrn_avatar_mv.cpp
+@@ -62,6 +62,21 @@ namespace dxvk {
+       return (std::isfinite(avg) && avg > 1.0e-5f) ? avg : 1.0f;
+     }
+ 
++    // Compare model origins in units of the previous model scale. Avoid
++    // linking a distant instance when the formerly tracked one disappears.
++    float modelStepSq(const float prev[16], const float cur[16]) {
++      const float scale = estimateColMajorScale(prev);
++      const float ratio = estimateColMajorScale(cur) / scale;
++      if (ratio < 0.9f || ratio > 1.1f)
++        return -1.0f;
++      float sum = 0.0f;
++      for (uint32_t i = 12; i < 15; i++) {
++        const float step = (cur[i] - prev[i]) / scale;
++        sum += step * step;
++      }
++      return std::isfinite(sum) ? sum : -1.0f;
++    }
++
+     bool isAffineBottomRow(float a, float b, float c, float d) {
+       return std::fabs(a) < 1.0e-3f
+           && std::fabs(b) < 1.0e-3f
+@@ -549,8 +564,68 @@ namespace dxvk {
+       };
+     };
+ 
+-    for (uint32_t idx : matchingIndices)
+-      keyCounts[makeSubmeshKey(m_recordedDraws[idx])]++;
++    bool duplicates = false;
++    for (uint32_t idx : matchingIndices) {
++      if (++keyCounts[makeSubmeshKey(m_recordedDraws[idx])] > 1u)
++        duplicates = true;
++    }
++
++    // Resolve only pairs sharing the actual vertex slice, layout and eye VP.
++    // The position pool is shared by both eyes and cannot represent two VBs.
++    struct Pair {
++      uint32_t first = ~0u;
++      uint32_t winner = ~0u;
++    };
++    std::unordered_map<DxvkWivrnAvatarSubmeshKey, Pair, DxvkWivrnAvatarSubmeshKeyHash> pairs;
++    constexpr float nearSq = 0.25f * 0.25f;
++    constexpr float farSq = 1.0f;
++    if (duplicates && m_config.cloneHistory && !frameDiscontinuity) {
++      for (uint32_t idx : matchingIndices) {
++        const auto& d = m_recordedDraws[idx];
++        auto key = makeSubmeshKey(d);
++        if (keyCounts.at(key) != 2u)
++          continue;
++        auto& pair = pairs[key];
++        if (pair.first == ~0u) {
++          pair.first = idx;
++          continue;
++        }
++
++        const auto& other = m_recordedDraws[pair.first];
++        if (!d.vbSlice.matches(other.vbSlice) || d.vbStride != other.vbStride
++         || d.posFormat != other.posFormat || d.posOffset != other.posOffset
++         || d.ibType != other.ibType || std::memcmp(d.curVP, other.curVP, sizeof(d.curVP)))
++          continue;
++
++        const auto prev = m_submeshes.find(key);
++        if (prev == m_submeshes.end() || prev->second.lastSeenFrameId != curFrame - 1u)
++          continue;
++
++        const float a = modelStepSq(prev->second.prevM, other.curM);
++        const float b = modelStepSq(prev->second.prevM, d.curM);
++        if (a >= 0.0f && a <= nearSq && b >= farSq)
++          pair.winner = pair.first;
++        else if (b >= 0.0f && b <= nearSq && a >= farSq)
++          pair.winner = idx;
++      }
++    }
++
++    auto stereoWinner = [&] (DxvkWivrnAvatarSubmeshKey key) -> uint32_t {
++      auto l = pairs.find(key);
++      if (l == pairs.end() || l->second.winner == ~0u)
++        return ~0u;
++      key.eyeIndex ^= 1u;
++      auto r = pairs.find(key);
++      if (r == pairs.end() || r->second.winner == ~0u)
++        return ~0u;
++      const auto& a = m_recordedDraws[l->second.winner];
++      const auto& b = m_recordedDraws[r->second.winner];
++      if (!a.vbSlice.matches(b.vbSlice) || a.vbStride != b.vbStride
++       || a.posOffset != b.posOffset || a.posFormat != b.posFormat
++       || std::memcmp(a.curM, b.curM, sizeof(a.curM)))
++        return ~0u;
++      return l->second.winner;
++    };
+ 
+     // Step 2: Group non-ambiguous draws by VbPoolKey so extract_pos.comp runs
+     // at most once per unique VbPoolKey per frame (even with 140 submeshes x 2 eyes).
+@@ -569,7 +644,13 @@ namespace dxvk {
+     for (uint32_t idx : matchingIndices) {
+       const auto& d = m_recordedDraws[idx];
+       auto sKey = makeSubmeshKey(d);
+-      if (keyCounts[sKey] > 1u) {
++      const bool duplicate = keyCounts.at(sKey) > 1u;
++      const uint32_t winner = duplicate ? stereoWinner(sKey) : idx;
++      if (winner != idx) {
++        if (winner != ~0u) {
++          out.skippedDraws++;
++          continue;
++        }
+         out.skippedDraws++;
+         out.ambiguousDraws++;
+         if (emittedAmbiguous.emplace(sKey, true).second) {
+@@ -771,12 +852,20 @@ namespace dxvk {
+         DxvkWivrnAvatarPendingCommit::SubmeshUpdate upd;
+         upd.key = sKey;
+         upd.ambiguous = false;
++        upd.trackedDuplicate = keyCounts.at(sKey) > 1u;
+         std::memcpy(upd.curM, d.curM, sizeof(upd.curM));
+         std::memcpy(upd.curVP, d.curVP, sizeof(upd.curVP));
+         out.pendingCommit.submeshUpdates.push_back(upd);
+ 
+         auto stIt = m_submeshes.find(sKey);
+-        const bool canReplay = !frameDiscontinuity
++        // When a pair becomes a single draw, the survivor might be the
++        // clone. Prime it without replay if continuity is no longer clear.
++        bool switched = false;
++        if (stIt != m_submeshes.end() && stIt->second.trackedDuplicate && !upd.trackedDuplicate) {
++          const float step = modelStepSq(stIt->second.prevM, d.curM);
++          switched = step < 0.0f || step > nearSq;
++        }
++        const bool canReplay = !frameDiscontinuity && !switched
+           && stIt != m_submeshes.end()
+           && stIt->second.lastSeenFrameId == (curFrame - 1u)
+           && rpIt->second.prevValid
+@@ -859,6 +948,7 @@ namespace dxvk {
+ 
+         auto& st = m_submeshes[u.key];
+         st.lastSeenFrameId = m_curFrameId;
++        st.trackedDuplicate = u.trackedDuplicate;
+         std::memcpy(st.prevM, u.curM, sizeof(st.prevM));
+         std::memcpy(st.prevVP, u.curVP, sizeof(st.prevVP));
+       }
+diff --git a/src/dxvk/dxvk_wivrn_avatar_mv.h b/src/dxvk/dxvk_wivrn_avatar_mv.h
+index ca1bdeb..c2ff039 100644
+--- a/src/dxvk/dxvk_wivrn_avatar_mv.h
++++ b/src/dxvk/dxvk_wivrn_avatar_mv.h
+@@ -191,6 +191,7 @@ namespace dxvk {
+     struct SubmeshUpdate {
+       DxvkWivrnAvatarSubmeshKey key;
+       bool                      ambiguous = false;
++      bool                      trackedDuplicate = false;
+       float                     curM[16] = { };
+       float                     curVP[16] = { };
+     };
+@@ -351,6 +352,7 @@ namespace dxvk {
+   private:
+ 
+     struct SubmeshState {
++      bool     trackedDuplicate = false;
+       uint64_t lastSeenFrameId = 0u;
+       float    prevM[16] = { };
+       float    prevVP[16] = { };
+diff --git a/src/dxvk/dxvk_wivrn_depth.cpp b/src/dxvk/dxvk_wivrn_depth.cpp
+index 1405b91..0fb7dd4 100644
+--- a/src/dxvk/dxvk_wivrn_depth.cpp
++++ b/src/dxvk/dxvk_wivrn_depth.cpp
+@@ -131,6 +131,7 @@ namespace dxvk {
+       c.reversedZ    = envNumber<int32_t>("DXVK_WIVRN_DEPTH_REVERSED", c.reversedZ, -1, 1);
+       c.nearZ        = envNumberOpt<float>("DXVK_WIVRN_DEPTH_NEAR", c.nearZ, 0.001f, 10.0f, c.nearOverride);
+       c.farZ         = envNumberOpt<float>("DXVK_WIVRN_DEPTH_FAR", c.farZ, 1.0f, 1.0e6f, c.farOverride);
++      c.cloneHistory = envFlag("DXVK_WIVRN_AVATAR_MV_CLONE_HISTORY", c.cloneHistory);
+       c.cameraGuard  = envFlag("DXVK_WIVRN_DEPTH_CAMERA_GUARD", c.cameraGuard);
+       c.pose         = envFlag("DXVK_WIVRN_DEPTH_POSE", c.pose);
+       c.nearestOnly  = env::getEnvVar("DXVK_WIVRN_DEPTH_FILTER") == "nearest";
+diff --git a/src/dxvk/dxvk_wivrn_depth.h b/src/dxvk/dxvk_wivrn_depth.h
+index fcf7f3c..15ada8a 100644
+--- a/src/dxvk/dxvk_wivrn_depth.h
++++ b/src/dxvk/dxvk_wivrn_depth.h
+@@ -60,6 +60,7 @@ namespace dxvk {
+     bool        farOverride  = false;  // true if DXVK_WIVRN_DEPTH_FAR was explicitly set
+     bool        pose         = true;   // export stereo camera pose (DXVK_WIVRN_DEPTH_POSE)
+     bool        cameraGuard  = true;
++    bool        cloneHistory = false;
+     bool        nearestOnly  = false;
+     bool        log          = false;
+     // Diagnostics (default on with DXVK_WIVRN_DEPTH_LOG=1): copy three raw

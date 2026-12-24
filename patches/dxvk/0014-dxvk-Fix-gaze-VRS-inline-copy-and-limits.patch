@@ -1,0 +1,117 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: vrchat-dfr-linux contributors <vrchat-dfr-linux@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 00:42:00 +0900
+Subject: [dxvk] Fix gaze VRS inline copy and limits
+
+Skip copyImageInline while a gaze VRS attachment is active so DXVK does
+not draw the built-in null-export input-attachment copy pipeline inside
+the VRS pass (missing RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR
+and dynamic FSR state). Also skip passes exceeding
+maxFragmentShadingRateRasterizationSamples or resolving to 1x1 coarse
+rate, and avoid setting VRS dynamic state or pipeline flags on
+HasRasterizerDiscard pipelines.
+
+---
+diff --git a/src/dxvk/dxvk_context.cpp b/src/dxvk/dxvk_context.cpp
+--- a/src/dxvk/dxvk_context.cpp
++++ b/src/dxvk/dxvk_context.cpp
+@@ -4800,6 +4800,13 @@
+     if (!m_flags.test(DxvkContextFlag::GpRenderPassActive))
+       return false;
+ 
++    // Do not run the built-in null-export input-attachment copy inside an active
++    // gaze VRS render pass: its pipeline lacks RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT
++    // (VUID-vkCmdDraw-imageView-06183) and dynamic FSR state (invalidating m_gazeVrsDrawFull),
++    // and coarse shading would degrade the copied image.
++    if (unlikely(m_gazeVrsPass == DxvkGazeVrs::PrepareResult::Attach))
++      return false;
++
+     // Ignore non-2D image due to extra complexity
+     if (dstImage.info().type != VK_IMAGE_TYPE_2D
+      || srcImage.info().type != VK_IMAGE_TYPE_2D)
+diff --git a/src/dxvk/dxvk_gaze_vrs.cpp b/src/dxvk/dxvk_gaze_vrs.cpp
+--- a/src/dxvk/dxvk_gaze_vrs.cpp
++++ b/src/dxvk/dxvk_gaze_vrs.cpp
+@@ -466,6 +466,9 @@
+     }
+ 
+     m_layers = fsrProps.layeredShadingRateAttachments ? MaxLayers : 1u;
++    m_maxSamples = fsrProps.maxFragmentShadingRateRasterizationSamples
++        ? fsrProps.maxFragmentShadingRateRasterizationSamples
++        : VK_SAMPLE_COUNT_1_BIT;
+ 
+     if (fsrProps.minFragmentShadingRateAttachmentTexelSize.width && fsrProps.minFragmentShadingRateAttachmentTexelSize.height)
+       m_texel = fsrProps.minFragmentShadingRateAttachmentTexelSize;
+@@ -727,6 +730,18 @@
+       return PrepareResult::Skip;
+     }
+ 
++    if (uint32_t(samples) > uint32_t(m_maxSamples))
++    {
++      if (!m_loggedSampleLimit)
++      {
++        Logger::warn(str::format("GazeVRS: pass with ", uint32_t(samples),
++            "x MSAA exceeds maxFragmentShadingRateRasterizationSamples (",
++            uint32_t(m_maxSamples), "x), rendering at full rate"));
++        m_loggedSampleLimit = true;
++      }
++      return PrepareResult::Skip;
++    }
++
+     if (cfg.drawFilter)
+     {
+       m_activePassKey = {
+@@ -739,6 +754,8 @@
+ 
+     m_mapWorker->candidates.fetch_add(1u, std::memory_order_relaxed);
+     const uint32_t coarse = resolveCoarse(samples);
++    if (coarse == 0u)
++      return PrepareResult::Skip;
+     const uint32_t mid = resolveRate(gazeMidRate(m_cfg.mid, coarse), samples);
+ 
+     const float eyeW = sbs ? float(extent.width) * 0.5f : float(extent.width);
+diff --git a/src/dxvk/dxvk_gaze_vrs.h b/src/dxvk/dxvk_gaze_vrs.h
+--- a/src/dxvk/dxvk_gaze_vrs.h
++++ b/src/dxvk/dxvk_gaze_vrs.h
+@@ -108,6 +108,8 @@
+     uint32_t m_layers = MaxLayers;
+     bool m_loggedLayered = false;
+     bool m_loggedTileLimit = false;
++    VkSampleCountFlagBits m_maxSamples = VK_SAMPLE_COUNT_1_BIT;
++    bool m_loggedSampleLimit = false;
+ 
+     // Render-thread copy of the live configuration, refreshed without
+     // blocking whenever the worker publishes a new generation.
+diff --git a/src/dxvk/dxvk_graphics.cpp b/src/dxvk/dxvk_graphics.cpp
+--- a/src/dxvk/dxvk_graphics.cpp
++++ b/src/dxvk/dxvk_graphics.cpp
+@@ -837,10 +837,10 @@
+         dyStates[dyInfo.dynamicStateCount++] = VK_DYNAMIC_STATE_SAMPLE_LOCATIONS_ENABLE_EXT;
+         dyStates[dyInfo.dynamicStateCount++] = VK_DYNAMIC_STATE_SAMPLE_LOCATIONS_EXT;
+       }
+-    }
+ 
+-    if (dxvkGazeVrsEnabled(device))
+-      dyStates[dyInfo.dynamicStateCount++] = VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR;
++      if (dxvkGazeVrsEnabled(device))
++        dyStates[dyInfo.dynamicStateCount++] = VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR;
++    }
+ 
+     if (dyInfo.dynamicStateCount)
+       dyInfo.pDynamicStates = dyStates.data();
+@@ -1495,11 +1495,11 @@
+ 
+     VkPipelineCreateFlags2CreateInfo flags = { VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO };
+ 
+-    // Required for every pipeline drawn in a pass with a shading rate attachment.
+-    if (dxvkGazeVrsEnabled(m_device))
+-      flags.flags |= VK_PIPELINE_CREATE_2_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
+-
+     if (!m_flags.test(DxvkGraphicsPipelineFlag::HasRasterizerDiscard)) {
++      // Required for every pipeline drawn in a pass with a shading rate attachment.
++      if (dxvkGazeVrsEnabled(m_device))
++        flags.flags |= VK_PIPELINE_CREATE_2_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
++
+       if (key.foState.feedbackLoop & VK_IMAGE_ASPECT_COLOR_BIT)
+         flags.flags |= VK_PIPELINE_CREATE_2_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
+ 

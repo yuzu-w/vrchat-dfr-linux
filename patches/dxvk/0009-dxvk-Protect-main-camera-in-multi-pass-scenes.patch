@@ -1,0 +1,390 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: vrchat-dfr-linux contributors <vrchat-dfr-linux@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 21:29:00 +0900
+Subject: [dxvk] Protect main camera in multi-pass WiVRn scenes
+
+Choose between verified views sharing depth using tested writes from
+each pass. For competing same-size views, prefer a verified view near
+the last submitted one to a distant secondary camera. Always export
+a current-frame matrix and keep single-camera snap turns and teleports.
+Apply the same arbitration across pre-clear captures and final submit.
+Expose per-pass diagnostics and an A/B switch.
+
+---
+diff --git a/src/dxvk/dxvk_wivrn_depth.cpp b/src/dxvk/dxvk_wivrn_depth.cpp
+index 1ec2891..1405b91 100644
+--- a/src/dxvk/dxvk_wivrn_depth.cpp
++++ b/src/dxvk/dxvk_wivrn_depth.cpp
+@@ -63,6 +63,19 @@ namespace dxvk {
+     }
+ 
+ 
++    void leftEyePosition(const wivrn_depth::StereoPoseResult& pose, float (&pos)[3]) {
++      const auto& v = pose.viewMatrix[0];
++      for (uint32_t i = 0; i < 3; i++)
++        pos[i] = -(v[i] * v[3] + v[4+i] * v[7] + v[8+i] * v[11]);
++    }
++
++
++    bool verifiedScene(const wivrn_depth::StereoPoseResult& pose) {
++      return pose.valid && (pose.poseFlags & wivrn_depth::PoseFlagVerifiedByVP)
++          && !(pose.poseFlags & wivrn_depth::PoseFlagObliqueProj);
++    }
++
++
+     bool isBetterPassPose(
+       const wivrn_depth::StereoPoseResult& cand,
+       const wivrn_depth::StereoPoseResult& cur) {
+@@ -118,6 +131,7 @@ namespace dxvk {
+       c.reversedZ    = envNumber<int32_t>("DXVK_WIVRN_DEPTH_REVERSED", c.reversedZ, -1, 1);
+       c.nearZ        = envNumberOpt<float>("DXVK_WIVRN_DEPTH_NEAR", c.nearZ, 0.001f, 10.0f, c.nearOverride);
+       c.farZ         = envNumberOpt<float>("DXVK_WIVRN_DEPTH_FAR", c.farZ, 1.0f, 1.0e6f, c.farOverride);
++      c.cameraGuard  = envFlag("DXVK_WIVRN_DEPTH_CAMERA_GUARD", c.cameraGuard);
+       c.pose         = envFlag("DXVK_WIVRN_DEPTH_POSE", c.pose);
+       c.nearestOnly  = env::getEnvVar("DXVK_WIVRN_DEPTH_FILTER") == "nearest";
+       c.log          = envFlag("DXVK_WIVRN_DEPTH_LOG", false);
+@@ -411,6 +425,8 @@ namespace dxvk {
+       return;
+ 
+     if (auto* track = findOrAddTrack(depthImage)) {
++      if (tested && m_activePass.active && m_activePass.image.ptr() == depthImage)
++        m_activePass.testedWrites++;
+       track->depthWrites++;
+       track->testedWrites += tested ? 1u : 0u;
+     }
+@@ -704,6 +720,66 @@ namespace dxvk {
+   }
+ 
+ 
++  // Only arbitrate between two observations in this frame. History never
++  // substitutes a matrix or vetoes a single camera, including a teleport.
++  bool DxvkWivrnDepth::preferCamera(
++    const wivrn_depth::StereoPoseResult& next,
++    const wivrn_depth::StereoPoseResult& current,
++          VkExtent2D extent, uint32_t layers, bool fallback) {
++    if (!m_config.cameraGuard || m_config.forcePass >= 0)
++      return fallback;
++
++    const bool a = verifiedScene(next);
++    const bool b = verifiedScene(current);
++    if (a != b) {
++      if (a != fallback)
++        m_statCameraChoices++;
++      return a;
++    }
++
++    if (!a || !m_hasPrevCamPos || m_prevIpd <= 0.0f
++     || extent.width != m_prevSceneW || extent.height != m_prevSceneH || layers != m_prevSceneLayers
++     || std::abs(next.ipdWorld / m_prevIpd - 1.0f) > 0.05f
++     || std::abs(current.ipdWorld / m_prevIpd - 1.0f) > 0.05f
++     || std::chrono::steady_clock::now() - m_prevSubmitTime > std::chrono::milliseconds(100))
++      return fallback;
++
++    auto distanceSq = [this] (const wivrn_depth::StereoPoseResult& pose) {
++      float pos[3];
++      leftEyePosition(pose, pos);
++      float d2 = 0.0f;
++      for (uint32_t i = 0; i < 3; i++) {
++        const float d = pos[i] - m_prevCamPos[i];
++        d2 += d * d;
++      }
++      return d2;
++    };
++
++    // Use virtual IPD so the cutoffs track avatar scale. Leave a wide dead
++    // band (roughly 0.4 to 1.3 metres). Rotation alone never trips this.
++    const float closeSq = 36.0f * m_prevIpd * m_prevIpd;
++    const float farSq = 400.0f * m_prevIpd * m_prevIpd;
++    const float da = distanceSq(next), db = distanceSq(current);
++    if ((da < closeSq && db > farSq) || (db < closeSq && da > farSq)) {
++      m_statCameraChoices++;
++      return da < db;
++    }
++    return fallback;
++  }
++
++
++  bool DxvkWivrnDepth::beatsStaged() {
++    if (!m_staged.valid || m_candidateArea != m_staged.area)
++      return !m_staged.valid || m_candidateArea > m_staged.area;
++
++    const bool fallback = m_candidateDepthWrites >= m_staged.depthWrites / 4u;
++    if (m_candidate.extent.width != m_staged.width || m_candidate.extent.height != m_staged.height
++     || m_candidate.layers != m_staged.layers)
++      return fallback;
++    return preferCamera(m_candidate.pose, m_staged.job.pose, m_candidate.extent, m_candidate.layers, fallback);
++  }
++
++
+   void DxvkWivrnDepth::finishActivePass() {
+     if (!m_activePass.active)
+       return;
+@@ -716,7 +792,12 @@ namespace dxvk {
+ 
+     if (pass.passLogIdx < m_framePasses.size()) {
+       const auto* img = reinterpret_cast<const DxvkImage*>(m_framePasses[pass.passLogIdx].imagePtr);
+-      m_framePasses[pass.passLogIdx].depthWrites = depthWritesFor(img);
++      auto& diag = m_framePasses[pass.passLogIdx];
++      diag.depthWrites = depthWritesFor(img);
++      diag.testedWrites = pass.testedWrites;
++      diag.poseFlags = pass.pose.poseFlags;
++      if (pass.pose.valid)
++        leftEyePosition(pass.pose, diag.eyePos);
+     }
+ 
+     if (m_failed || pass.image == nullptr)
+@@ -724,11 +805,20 @@ namespace dxvk {
+ 
+     if (pass.pose.valid) {
+       if (auto* track = findOrAddTrack(pass.image.ptr())) {
+-        if (isBetterPassPose(pass.pose, track->pose)
+-         || !track->pose.valid
+-         || ((pass.pose.poseFlags & wivrn_depth::PoseFlagVerifiedByVP)
+-             && !(pass.pose.poseFlags & wivrn_depth::PoseFlagObliqueProj))) {
++        bool replace = isBetterPassPose(pass.pose, track->pose) || verifiedScene(pass.pose);
++        if (m_config.cameraGuard && m_config.forcePass < 0
++         && verifiedScene(pass.pose) && verifiedScene(track->pose)) {
++          // Compare this pass's own writes, not cumulative writes to the
++          // attachment. A depth-tested overlay can bind a different camera.
++          replace = pass.testedWrites > track->poseWrites;
++          if (pass.testedWrites && track->poseWrites)
++            replace = preferCamera(pass.pose, track->pose, pass.extent, pass.layers, replace);
++          if (!replace && std::memcmp(pass.pose.viewMatrix, track->pose.viewMatrix, sizeof(pass.pose.viewMatrix)))
++            m_statPoseProtected++;
++        }
++        if (replace) {
+           track->pose = pass.pose;
++          track->poseWrites = pass.testedWrites;
+         }
+       }
+     }
+@@ -760,10 +850,13 @@ namespace dxvk {
+         return;
+       }
+ 
+-      promote = !m_candidate.dirty
+-      || area > m_candidateArea
+-      || (area == m_candidateArea
+-          && (m_candidate.image == pass.image || dw >= m_candidateDepthWrites / 4u));
++      promote = !m_candidate.dirty || area > m_candidateArea;
++      if (m_candidate.dirty && area == m_candidateArea) {
++        promote = m_candidate.image == pass.image || dw >= m_candidateDepthWrites / 4u;
++        if (m_candidate.image != pass.image && pass.extent.width == m_candidate.extent.width
++         && pass.extent.height == m_candidate.extent.height && pass.layers == m_candidate.layers)
++          promote = preferCamera(track ? track->pose : pass.pose, m_candidate.pose, pass.extent, pass.layers, promote);
++      }
+     }
+ 
+     if (!promote)
+@@ -777,7 +870,9 @@ namespace dxvk {
+     wivrn_depth::StereoPoseResult effectivePose;
+     const bool sameImage = (m_candidate.image == pass.image);
+ 
+-    if (pass.pose.valid) {
++    if (m_config.cameraGuard && m_config.forcePass < 0 && track && verifiedScene(track->pose)) {
++      effectivePose = track->pose;
++    } else if (pass.pose.valid) {
+       effectivePose = pass.pose;
+       if (sameImage && isBetterPassPose(m_candidate.pose, pass.pose))
+         effectivePose = m_candidate.pose;
+@@ -860,10 +955,8 @@ namespace dxvk {
+     m_prevSubmitTime = std::chrono::steady_clock::now();
+ 
+     if (pose.valid) {
+-      const auto& vm = pose.viewMatrix[0];
+-      m_prevCamPos[0] = -(vm[0] * vm[3] + vm[4] * vm[7] + vm[8]  * vm[11]);
+-      m_prevCamPos[1] = -(vm[1] * vm[3] + vm[5] * vm[7] + vm[9]  * vm[11]);
+-      m_prevCamPos[2] = -(vm[2] * vm[3] + vm[6] * vm[7] + vm[10] * vm[11]);
++      leftEyePosition(pose, m_prevCamPos);
++      m_prevIpd = verifiedScene(pose) ? pose.ipdWorld : 0.0f;
+       m_hasPrevCamPos = true;
+     } else {
+       m_hasPrevCamPos = false;
+@@ -1056,7 +1149,10 @@ namespace dxvk {
+       bool frameDiscont = checkFrameDiscontinuity(
+         m_candidate.extent.width, m_candidate.extent.height, m_candidate.layers, m_candidate.pose);
+ 
+-      if (frameDiscont && !m_avatarDiscontinuity) {
++      // A provisional pre-clear capture may lose to the main view. Its
++      // discontinuity gates its own replay only. commitFrame advances the
++      // history generation once, using only the winning capture's updates.
++      if (!m_config.cameraGuard && frameDiscont && !m_avatarDiscontinuity) {
+         m_avatarMv.invalidateHistory();
+         m_avatarDiscontinuity = true;
+       }
+@@ -1135,13 +1231,8 @@ namespace dxvk {
+ 
+     m_candidateDepthWrites = dw;
+ 
+-    if (m_staged.valid) {
+-      bool beatsStaged = m_candidateArea > m_staged.area
+-        || (m_candidateArea == m_staged.area && dw >= m_staged.depthWrites / 4u);
+-
+-      if (!beatsStaged)
+-        return false;
+-    }
++    if (!beatsStaged())
++      return false;
+ 
+     return prepareCaptureFromCandidate(capture);
+   }
+@@ -1151,6 +1242,8 @@ namespace dxvk {
+     releaseStagedSlot();
+ 
+     m_staged.valid = true;
++    m_staged.passIdx = m_candidate.passIdx;
++    m_staged.imagePtr = reinterpret_cast<uintptr_t>(capture.image.ptr());
+     m_staged.job = makeJob(capture);
+     m_staged.area = capture.area;
+     m_staged.depthWrites = capture.depthWrites;
+@@ -1182,6 +1275,7 @@ namespace dxvk {
+     if (auto* track = findOrAddTrack(depthImage)) {
+       track->depthWrites = 0u;
+       track->testedWrites = 0u;
++      track->poseWrites = 0u;
+       track->pose = wivrn_depth::StereoPoseResult();
+       if (hasClearVal) {
+         track->reversedZ = clearVal < 0.5f;
+@@ -1213,10 +1307,7 @@ namespace dxvk {
+ 
+     const bool candidateUsable = m_candidate.dirty
+       && (m_candidateDepthWrites > 0u || m_config.forcePass >= 0);
+-    const bool candidateWins = candidateUsable
+-      && (!m_staged.valid
+-          || m_candidateArea > m_staged.area
+-          || (m_candidateArea == m_staged.area && m_candidateDepthWrites >= m_staged.depthWrites / 4u));
++    const bool candidateWins = candidateUsable && beatsStaged();
+ 
+     if (candidateWins) {
+       if (!prepareCaptureFromCandidate(capture)) {
+@@ -1231,7 +1322,7 @@ namespace dxvk {
+           m_lastChosen = {
+             true, m_staged.width, m_staged.height, m_staged.layers, m_staged.samples,
+             m_staged.colorFormat, m_staged.depthFormat, m_staged.reversedZ, m_staged.infiniteFar,
+-            m_staged.depthWrites, "pre_clear", ~0u, 0u,
++            m_staged.depthWrites, "pre_clear", m_staged.passIdx, m_staged.imagePtr,
+             { m_staged.job.nearZ[0], m_staged.job.nearZ[1] },
+             { m_staged.job.farZ[0],  m_staged.job.farZ[1]  },
+             m_staged.job.pose
+@@ -1283,7 +1374,7 @@ namespace dxvk {
+       m_lastChosen = {
+         true, m_staged.width, m_staged.height, m_staged.layers, m_staged.samples,
+         m_staged.colorFormat, m_staged.depthFormat, m_staged.reversedZ, m_staged.infiniteFar,
+-        m_staged.depthWrites, "pre_clear", ~0u, 0u,
++        m_staged.depthWrites, "pre_clear", m_staged.passIdx, m_staged.imagePtr,
+         { m_staged.job.nearZ[0], m_staged.job.nearZ[1] },
+         { m_staged.job.farZ[0],  m_staged.job.farZ[1]  },
+         m_staged.job.pose
+@@ -1906,6 +1997,9 @@ namespace dxvk {
+       "captured=", captured, "\n",
+       "published=", published, "\n",
+       "pre_clear=", preClear, "\n",
++      "camera_guard=", m_config.cameraGuard ? 1 : 0, "\n",
++      "pose_protected=", m_statPoseProtected, "\n",
++      "camera_choices=", m_statCameraChoices, "\n",
+       "oblique_skipped=", m_statObliqueSkipped, "\n",
+       "draw_clear=", m_statDrawClear, "\n",
+       "submit=", submit, "\n",
+@@ -2026,6 +2120,9 @@ namespace dxvk {
+         " tw=", p.testWriteDraws,
+         " ops=0x", std::hex, p.compareOps, std::dec,
+         " vpmin=[", p.vpMinLo, ",", p.vpMinHi, "]",
++        " tested_writes=", p.testedWrites,
++        " pose_flags=", p.poseFlags,
++        " eye0_pos=(", p.eyePos[0], ",", p.eyePos[1], ",", p.eyePos[2], ")",
+         " vpmax=[", p.vpMaxLo, ",", p.vpMaxHi, "]\n");
+     }
+ 
+@@ -2085,6 +2182,8 @@ namespace dxvk {
+         " submit=", m_statSubmit,
+         " pose_hits(cache/cold/split/miss)=",
+         m_statPoseCacheHit, "/", m_statPoseColdHit, "/", m_statPoseSplitHit, "/", m_statPoseMiss,
++        " pose_protected=", m_statPoseProtected,
++        " camera_choices=", m_statCameraChoices,
+         " oblique_skipped=", m_statObliqueSkipped,
+         " avatar_mv(sh/dr/rep/skip/amb)=",
+         dxvkWivrnAvatarShaderCount(), "/", m_statAvatarDraws, "/", m_statAvatarReplayed,
+@@ -2102,6 +2201,8 @@ namespace dxvk {
+       m_statPoseColdHit = 0u;
+       m_statPoseSplitHit = 0u;
+       m_statPoseMiss = 0u;
++      m_statPoseProtected = 0u;
++      m_statCameraChoices = 0u;
+       m_statObliqueSkipped = 0u;
+       m_statAvatarDraws = 0u;
+       m_statAvatarReplayed = 0u;
+diff --git a/src/dxvk/dxvk_wivrn_depth.h b/src/dxvk/dxvk_wivrn_depth.h
+index e2cb837..fcf7f3c 100644
+--- a/src/dxvk/dxvk_wivrn_depth.h
++++ b/src/dxvk/dxvk_wivrn_depth.h
+@@ -59,6 +59,7 @@ namespace dxvk {
+     bool        nearOverride = false;  // true if DXVK_WIVRN_DEPTH_NEAR was explicitly set
+     bool        farOverride  = false;  // true if DXVK_WIVRN_DEPTH_FAR was explicitly set
+     bool        pose         = true;   // export stereo camera pose (DXVK_WIVRN_DEPTH_POSE)
++    bool        cameraGuard  = true;
+     bool        nearestOnly  = false;
+     bool        log          = false;
+     // Diagnostics (default on with DXVK_WIVRN_DEPTH_LOG=1): copy three raw
+@@ -310,6 +311,7 @@ namespace dxvk {
+     struct DepthImageTrack {
+       const DxvkImage*              image = nullptr;
+       uint32_t                      depthWrites = 0u;
++      uint32_t                      poseWrites = 0u;
+       uint32_t                      testedWrites = 0u;   // depth test on, compare op not ALWAYS
+       bool                          reversedZ = true;
+       bool                          hasClearHint = false;
+@@ -353,6 +355,9 @@ namespace dxvk {
+       uint32_t         viewLayers = 0u;
+       bool             depthWritable = false;
+       int32_t          vrs = -1;
++      uint32_t         poseFlags = 0u;
++      float            eyePos[3] = { };
++      uint32_t         testedWrites = 0u;
+       uint32_t         draws = 0u;
+       uint32_t         testDraws = 0u;
+       uint32_t         writeDraws = 0u;
+@@ -378,6 +383,7 @@ namespace dxvk {
+       uint32_t                      passLogIdx = ~0u;
+       std::array<VsCbTrack, MaxTrackedVsCbs> vsCbs = { };
+       uint32_t                      vsCbCount = 0u;
++      uint32_t                      testedWrites = 0u;
+       uint32_t                      poseObserveDraws = 0u;
+       wivrn_depth::StereoPoseResult pose;
+       bool                          poseLocked = false;
+@@ -426,6 +432,8 @@ namespace dxvk {
+     };
+ 
+     struct StagedCapture {
++      uint32_t passIdx = ~0u;
++      uintptr_t imagePtr = 0u;
+       bool     valid = false;
+       Job      job;
+       uint64_t area = 0u;
+@@ -497,6 +505,7 @@ namespace dxvk {
+     uint32_t                  m_prevSceneH = 0u;
+     uint32_t                  m_prevSceneLayers = 0u;
+     bool                      m_hasPrevCamPos = false;
++    float                     m_prevIpd = 0.0f;
+     float                     m_prevCamPos[3] = { };
+     std::chrono::steady_clock::time_point m_prevSubmitTime = { };
+     uint32_t                  m_frameEarlySkippedAvatarDraws = 0u;
+@@ -535,6 +544,8 @@ namespace dxvk {
+     uint32_t                  m_statPoseColdHit = 0u;
+     uint32_t                  m_statPoseSplitHit = 0u;
+     uint32_t                  m_statPoseMiss = 0u;
++    uint32_t                  m_statPoseProtected = 0u;
++    uint32_t                  m_statCameraChoices = 0u;
+     uint32_t                  m_statObliqueSkipped = 0u;
+     uint32_t                  m_statAvatarDraws = 0u;
+     uint32_t                  m_statAvatarReplayed = 0u;
+@@ -562,6 +573,10 @@ namespace dxvk {
+     uint32_t depthWritesFor(const DxvkImage* depthImage) const;
+     void releaseVsCbRefs(ActivePass& pass);
+     void resolveActivePassPose(ActivePass& pass);
++    bool preferCamera(const wivrn_depth::StereoPoseResult& next,
++                      const wivrn_depth::StereoPoseResult& current,
++                      VkExtent2D extent, uint32_t layers, bool fallback);
++    bool beatsStaged();
+     bool prepareCaptureFromCandidate(DxvkWivrnDepthCapture& capture);
+     Job makeJob(const DxvkWivrnDepthCapture& capture) const;
+     void commitWinningAvatarFrame(

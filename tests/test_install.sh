@@ -131,7 +131,14 @@ mkdir -p "$fake_repo/scripts" && cp "$repo_dir/scripts/proton.py" "$fake_repo/sc
 build "$fake_repo/dist/dxvk-plain" "$ge"
 fails "$fake_repo/scripts/proton.py" install GE-Rel
 build "$fake_repo/dist/dxvk-ge" "$ge" GE-Proton11-12
+# A later build can sort after the old one. Skip newer incomplete pairs.
+touch -t 202401010000 "$fake_repo/dist/dxvk-ge/"*.dll
+build "$fake_repo/dist/dxvk-z" "$ge" GE-Proton11-12
+echo newest >> "$fake_repo/dist/dxvk-z/dxgi.dll"
+build "$fake_repo/dist/dxvk-incomplete" "$ge" GE-Proton11-12
+rm "$fake_repo/dist/dxvk-incomplete/dxgi.dll"
 "$fake_repo/scripts/proton.py" install GE-Rel >/dev/null
+grep -q newest "$(dll GE-Rel-dfr dxgi.dll)"
 grep -q 'GE-Proton11-12-dfr' "$(dll GE-Rel-dfr d3d11.dll)"
 chmod -R u+w "$tools/GE-Rel" && rm -rf "$tools/GE-Rel"
 "$fake_repo/scripts/proton.py" install GE-Rel-dfr >/dev/null

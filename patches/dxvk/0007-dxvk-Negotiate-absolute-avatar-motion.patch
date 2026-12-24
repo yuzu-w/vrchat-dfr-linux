@@ -1,0 +1,399 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: vrchat-dfr-linux contributors <vrchat-dfr-linux@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 20:55:00 +0900
+Subject: [dxvk] Negotiate absolute avatar motion and count replay rejects
+
+Select screen motion only when the WVD1 v3 consumer advertises support.
+Keep the selected mode with the capture until the asynchronous readback.
+Optional per-capture counters measure discarded fragment invocations.
+
+---
+diff --git a/src/dxvk/dxvk_context.cpp b/src/dxvk/dxvk_context.cpp
+index ae35b64..5507fbf 100644
+--- a/src/dxvk/dxvk_context.cpp
++++ b/src/dxvk/dxvk_context.cpp
+@@ -5746,8 +5746,24 @@ namespace dxvk {
+       VkDeviceSize(mv.drawEntries.size()) * sizeof(DxvkWivrnAvatarDrawGpuEntry);
+     std::memcpy(mv.drawDataBuf->mapPtr(0), mv.drawEntries.data(), size_t(drawDataBytes));
+ 
++    {
++      DxvkResourceAccess initAccess(*mv.mvReadbackBuf, 0u, DxvkWivrnAvatarMv::MvReadbackHeaderBytes,
++        VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
++      syncResources(DxvkCmdBuffer::ExecBuffer, 1u, &initAccess);
++
++      const uint32_t initBbox[12] = {
++        0xffffffffu, 0xffffffffu, 0u, 0u,
++        0xffffffffu, 0xffffffffu, 0u, 0u,
++      };
++      static_assert(sizeof(initBbox) == DxvkWivrnAvatarMv::MvReadbackHeaderBytes);
++      auto rbHdr = mv.mvReadbackBuf->getSliceInfo(0u, DxvkWivrnAvatarMv::MvReadbackHeaderBytes);
++      m_cmd->cmdUpdateBuffer(DxvkCmdBuffer::ExecBuffer, rbHdr.buffer, rbHdr.offset, sizeof(initBbox), initBbox);
++    }
++
+     std::vector<DxvkResourceAccess> replayBarriers;
+-    replayBarriers.reserve(4u + mv.replayDraws.size() * 3u);
++    replayBarriers.reserve(5u + mv.replayDraws.size() * 3u);
++    replayBarriers.emplace_back(*mv.mvReadbackBuf, 0u, DxvkWivrnAvatarMv::MvReadbackHeaderBytes,
++      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
+     replayBarriers.emplace_back(*mv.drawDataBuf, 0u, drawDataBytes,
+       VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT);
+     replayBarriers.emplace_back(*depthView,
+@@ -5812,11 +5828,13 @@ namespace dxvk {
+     m_cmd->cmdBindPipeline(DxvkCmdBuffer::ExecBuffer,
+       VK_PIPELINE_BIND_POINT_GRAPHICS, mv.replayPipeline);
+ 
+-    std::array<DxvkDescriptorWrite, 2u> replayDesc = { };
++    std::array<DxvkDescriptorWrite, 3u> replayDesc = { };
+     replayDesc[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+     replayDesc[0].buffer = mv.drawDataBuf->getSliceInfo(0u, drawDataBytes);
+     replayDesc[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+     replayDesc[1].descriptor = depthView->getDescriptor();
++    replayDesc[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
++    replayDesc[2].buffer = mv.mvReadbackBuf->getSliceInfo(0u, DxvkWivrnAvatarMv::MvReadbackHeaderBytes);
+ 
+     uint32_t curEye = ~0u;
+     const DxvkBuffer* boundCurPos = nullptr;
+@@ -5857,6 +5875,8 @@ namespace dxvk {
+       push.maxLocalJump = capture.avatarMvMaxJump;
+       push.depthTol = capture.avatarMvDepthTol;
+       push.maxResidual = capture.avatarMvMaxResidual;
++      push.absoluteXY = capture.avatarMvAbsolute;
++      push.collectStats = capture.avatarMvStats;
+ 
+       if (i == 0u) {
+         m_cmd->bindResources(DxvkCmdBuffer::ExecBuffer, mv.replayLayout,
+@@ -5903,19 +5923,6 @@ namespace dxvk {
+     const VkDeviceSize rbTotalSize = DxvkWivrnAvatarMv::MvReadbackHeaderBytes
+       + VkDeviceSize(mv.dstWidth) * mv.dstHeight * 2u * sizeof(uint32_t);
+ 
+-    {
+-      DxvkResourceAccess initAccess(*mv.mvReadbackBuf, 0u, DxvkWivrnAvatarMv::MvReadbackHeaderBytes,
+-        VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+-      syncResources(DxvkCmdBuffer::ExecBuffer, 1u, &initAccess);
+-
+-      const uint32_t initBbox[8] = {
+-        0xffffffffu, 0xffffffffu, 0u, 0u,
+-        0xffffffffu, 0xffffffffu, 0u, 0u,
+-      };
+-      auto rbHdr = mv.mvReadbackBuf->getSliceInfo(0u, DxvkWivrnAvatarMv::MvReadbackHeaderBytes);
+-      m_cmd->cmdUpdateBuffer(DxvkCmdBuffer::ExecBuffer, rbHdr.buffer, rbHdr.offset, sizeof(initBbox), initBbox);
+-    }
+-
+     small_vector<DxvkResourceAccess, 2u> quantBarriers;
+     quantBarriers.emplace_back(*mv.mvSampledView,
+       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT, false);
+diff --git a/src/dxvk/dxvk_wivrn_avatar_mv.cpp b/src/dxvk/dxvk_wivrn_avatar_mv.cpp
+index 2d5b7a1..04a54ce 100644
+--- a/src/dxvk/dxvk_wivrn_avatar_mv.cpp
++++ b/src/dxvk/dxvk_wivrn_avatar_mv.cpp
+@@ -203,13 +203,14 @@ namespace dxvk {
+ 
+       // 3. Replay graphics pipelines ([isMsaa][isReversed])
+       {
+-        DxvkDescriptorSetLayoutBinding bindings[2] = {
++        DxvkDescriptorSetLayoutBinding bindings[3] = {
+           { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u, VK_SHADER_STAGE_VERTEX_BIT   },
+           { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  1u, VK_SHADER_STAGE_FRAGMENT_BIT },
++          { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u, VK_SHADER_STAGE_FRAGMENT_BIT },
+         };
+         m_replayLayout = m_device->createBuiltInPipelineLayout(0u,
+           VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+-          sizeof(DxvkWivrnMvReplayPush), 2u, bindings);
++          sizeof(DxvkWivrnMvReplayPush), 3u, bindings);
+ 
+         std::array<VkVertexInputBindingDescription, 2> viBindings = {{
+           { 0u, 12u, VK_VERTEX_INPUT_RATE_VERTEX },
+@@ -385,7 +386,8 @@ namespace dxvk {
+       DxvkBufferCreateInfo info = { };
+       info.size = MvReadbackTotalBytes;
+       info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+-      info.stages = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT;
++      info.stages = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
++                  | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT;
+       info.access = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT;
+       info.debugName = "WiVRn avatar MV readback";
+ 
+diff --git a/src/dxvk/dxvk_wivrn_avatar_mv.h b/src/dxvk/dxvk_wivrn_avatar_mv.h
+index 018908b..ca1bdeb 100644
+--- a/src/dxvk/dxvk_wivrn_avatar_mv.h
++++ b/src/dxvk/dxvk_wivrn_avatar_mv.h
+@@ -166,8 +166,8 @@ namespace dxvk {
+     float    maxLocalJump;
+     float    depthTol;
+     float    maxResidual;
+-    uint32_t pad0;
+-    uint32_t pad1;
++    uint32_t absoluteXY;
++    uint32_t collectStats;
+     uint32_t pad2;
+   };
+   static_assert(sizeof(DxvkWivrnMvReplayPush) == 64);
+@@ -294,7 +294,7 @@ namespace dxvk {
+     static constexpr uint32_t MaxRecordedDraws       = 4096u;
+     static constexpr uint32_t LargeVbVertexThreshold = 131072u;
+     static constexpr uint32_t MaxPoolVertices        = 524288u;
+-    static constexpr VkDeviceSize MvReadbackHeaderBytes = 32u; // uvec4 bbox[2]
++    static constexpr VkDeviceSize MvReadbackHeaderBytes = 48u; // uvec4 bbox[2], rejected[4]
+     static constexpr VkDeviceSize MvReadbackTotalBytes =
+       MvReadbackHeaderBytes + VkDeviceSize(wivrn_depth::MaxMvSamples) * sizeof(uint32_t);
+     static constexpr VkDeviceSize DrawDataBufferBytes =
+diff --git a/src/dxvk/dxvk_wivrn_depth.cpp b/src/dxvk/dxvk_wivrn_depth.cpp
+index 9e941a7..57b47cf 100644
+--- a/src/dxvk/dxvk_wivrn_depth.cpp
++++ b/src/dxvk/dxvk_wivrn_depth.cpp
+@@ -125,6 +125,8 @@ namespace dxvk {
+       c.forcePass    = envNumber<int32_t>("DXVK_WIVRN_DEPTH_FORCE_PASS", c.forcePass, -1, 63);
+       c.drawClear    = envFlag("DXVK_WIVRN_DEPTH_DRAW_CLEAR", c.drawClear);
+       c.avatarMv         = envFlag("DXVK_WIVRN_AVATAR_MV", c.avatarMv);
++      c.avatarMvAbsolute = envFlag("DXVK_WIVRN_AVATAR_MV_ABSOLUTE", c.avatarMvAbsolute);
++      c.avatarMvStats    = envFlag("DXVK_WIVRN_AVATAR_MV_STATS", c.avatarMvStats);
+       c.avatarMvMaxJump  = envNumber<float>("DXVK_WIVRN_AVATAR_MV_MAX_JUMP", c.avatarMvMaxJump, 0.01f, 100.0f);
+       c.avatarMvDepthTol = envNumber<float>("DXVK_WIVRN_AVATAR_MV_DEPTH_TOL", c.avatarMvDepthTol, 0.001f, 1.0f);
+ 
+@@ -1044,6 +1046,9 @@ namespace dxvk {
+ 
+     // Prepare VRChat Avatar Residual MV dispatch (WVD1 v3 + SpaceWarp active)
+     capture.avatarMv = DxvkWivrnAvatarMvDispatch();
++    capture.avatarMvAbsolute = m_config.avatarMvAbsolute && m_shmVersion >= wivrn_depth::ShmVersion
++      && (__atomic_load_n(&server.mvCapabilities, __ATOMIC_ACQUIRE) & wivrn_depth::MvAbsoluteXY);
++    capture.avatarMvStats = m_config.avatarMvStats;
+     capture.avatarMvMaxJump = m_config.avatarMvMaxJump;
+     capture.avatarMvDepthTol = m_config.avatarMvDepthTol;
+     capture.avatarMvMaxResidual = m_config.avatarMvMaxResidual;
+@@ -1095,6 +1100,7 @@ namespace dxvk {
+     job.probeWidth = capture.probeBuffer != nullptr ? capture.probeWidth : 0u;
+     job.probeRowCount = capture.probeBuffer != nullptr ? uint32_t(capture.probeRows.size()) : 0u;
+     job.hasMvReadback = capture.avatarMv.hasMvReadback;
++    job.mvAbsolute = capture.avatarMvAbsolute;
+     job.mvAvatarDraws = capture.avatarMv.replayedDraws;
+     job.mvSkippedDraws = capture.avatarMv.skippedDraws;
+     job.pose = capture.pose;
+@@ -1723,7 +1729,12 @@ namespace dxvk {
+ 
+       if (job.hasMvReadback && m_slots[job.slot].mvBuffer != nullptr) {
+         const auto* hdrWords = reinterpret_cast<const uint32_t*>(m_slots[job.slot].mvBuffer->mapPtr(0));
+-        const uint32_t* mvSrc = hdrWords + 8u; // after 32-byte bbox header
++        const uint32_t* mvSrc = hdrWords + DxvkWivrnAvatarMv::MvReadbackHeaderBytes / sizeof(uint32_t);
++        if (m_config.avatarMvStats) {
++          Logger::info(str::format("WivrnAvatarMV fseq=", frameSeq, " mode=", job.mvAbsolute ? "absolute" : "residual",
++            " rejected_fragments jump=", hdrWords[8], " clip=", hdrWords[9],
++            " magnitude=", hdrWords[10], " depth=", hdrWords[11]));
++        }
+         int16_t* mvDst = dst.mvPixels;
+         uint32_t totalPackedPixels = 0u;
+ 
+@@ -1757,7 +1768,7 @@ namespace dxvk {
+       }
+ 
+       fillCommonHeader(dst.hdr, v3Flags);
+-      dst.hdr.mvFlags = 0u;
++      dst.hdr.mvFlags = mvPayloadBytes && job.mvAbsolute ? wivrn_depth::MvAbsoluteXY : 0u;
+       dst.hdr.mvPayloadBytes = mvPayloadBytes;
+       std::memcpy(dst.hdr.mvBbox, bbox, sizeof(bbox));
+       dst.hdr.mvWidth = job.width;
+diff --git a/src/dxvk/dxvk_wivrn_depth.h b/src/dxvk/dxvk_wivrn_depth.h
+index 632d12f..a884a11 100644
+--- a/src/dxvk/dxvk_wivrn_depth.h
++++ b/src/dxvk/dxvk_wivrn_depth.h
+@@ -74,6 +74,8 @@ namespace dxvk {
+     bool        drawClear    = true;
+     // VRChat Avatar Residual MV capture & replay (WVD1 v3, default on with DXVK_WIVRN_DEPTH=1)
+     bool        avatarMv            = true;
++    bool        avatarMvAbsolute    = true; // requires server capability
++    bool        avatarMvStats       = false; // expensive fragment rejection counters
+     float       avatarMvMaxJump     = 0.35f; // metres (DXVK_WIVRN_AVATAR_MV_MAX_JUMP)
+     float       avatarMvDepthTol    = 0.05f; // relative tolerance (DXVK_WIVRN_AVATAR_MV_DEPTH_TOL)
+     float       avatarMvMaxResidual = 0.75f; // NDC residual reject threshold
+@@ -148,6 +150,8 @@ namespace dxvk {
+     DxvkWivrnAvatarMvDispatch     avatarMv;
+     float                         avatarMvMaxJump = 0.35f;
+     float                         avatarMvDepthTol = 0.05f;
++    bool                          avatarMvAbsolute = false;
++    bool                          avatarMvStats = false;
+     float                         avatarMvMaxResidual = 0.75f;
+   };
+ 
+@@ -414,6 +418,7 @@ namespace dxvk {
+       uint32_t                      probeWidth = 0u;
+       uint32_t                      probeRowCount = 0u;
+       bool                          hasMvReadback = false;
++      bool                          mvAbsolute = false;
+       uint32_t                      mvAvatarDraws = 0u;
+       uint32_t                      mvSkippedDraws = 0u;
+       wivrn_depth::StereoPoseResult pose;
+diff --git a/src/dxvk/dxvk_wivrn_depth_shm.h b/src/dxvk/dxvk_wivrn_depth_shm.h
+index 92abd75..a98cd71 100644
+--- a/src/dxvk/dxvk_wivrn_depth_shm.h
++++ b/src/dxvk/dxvk_wivrn_depth_shm.h
+@@ -53,6 +53,9 @@ namespace dxvk::wivrn_depth {
+     PoseFlagObliqueProj     = 1u << 3, // P has non-zero oblique clip terms
+   };
+ 
++  // Negotiated per capture. A legacy v3 server zeroes mvCapabilities.
++  constexpr uint32_t MvAbsoluteXY = 1u << 0;
++
+   // Written only by the WiVRn server
+   struct alignas(64) ServerControl {
+     uint32_t magic;
+@@ -72,8 +75,10 @@ namespace dxvk::wivrn_depth {
+     // Predicted display time of the application's newest frame (written at xrWaitFrame),
+     // echoed in the slot of the depth captured for that frame. 0 for older servers.
+     int64_t  appDisplayTimeNs;
+-    uint32_t reserved2[2];
++    uint32_t mvCapabilities;
++    uint32_t reserved2;
+   };
++  static_assert(offsetof(ServerControl, mvCapabilities) == 56);
+ 
+   // Written only by the producer
+   struct alignas(64) ProducerHeader {
+@@ -151,7 +156,7 @@ namespace dxvk::wivrn_depth {
+     float    detectedFarZ[2];     // 176..183 (8 B) extracted from P[e], 0 if unknown or infinite
+ 
+     // Bytes 184..255 (v3 avatar residual MV extension):
+-    uint32_t mvFlags;             // 184..187 (4 B): reserved, 0
++    uint32_t mvFlags;             // 184..187 (4 B): MvAbsoluteXY or 0 (residual)
+     uint32_t mvPayloadBytes;      // 188..191 (4 B): valid bytes written into mvPixels
+     uint16_t mvBbox[2][4];        // 192..207 (16 B): per-eye half-open {x0, y0, x1, y1}, {0,0,0,0} if empty
+     uint16_t mvWidth;             // 208..209 (2 B): MV grid width per eye (<= 512)
+diff --git a/src/dxvk/shaders/dxvk_wivrn_mv_quantize.comp b/src/dxvk/shaders/dxvk_wivrn_mv_quantize.comp
+index 5abcae4..e4b6706 100644
+--- a/src/dxvk/shaders/dxvk_wivrn_mv_quantize.comp
++++ b/src/dxvk/shaders/dxvk_wivrn_mv_quantize.comp
+@@ -18,6 +18,7 @@ layout(set = 0, binding = 0) uniform texture2D s_mv;
+ 
+ layout(set = 0, binding = 1, std430) queuefamilycoherent buffer dst_t {
+   uvec4 bbox[2]; // { x0, y0, x1, y1 } per eye, pre-filled with { ~0u, ~0u, 0u, 0u }
++  uvec4 rejected; // replay statistics, not part of the SHM payload
+   uint  pixels[];
+ } s_dst;
+ 
+diff --git a/src/dxvk/shaders/dxvk_wivrn_mv_replay.glsl b/src/dxvk/shaders/dxvk_wivrn_mv_replay.glsl
+index 5dc76af..d7e72a9 100644
+--- a/src/dxvk/shaders/dxvk_wivrn_mv_replay.glsl
++++ b/src/dxvk/shaders/dxvk_wivrn_mv_replay.glsl
+@@ -1,9 +1,10 @@
+ // Fragment shader body for Avatar Residual MV replay pass.
+-// Computes Vulkan-NDC residual MV (+X right, +Y down), rejects BlendShape
++// Computes Vulkan-NDC absolute or residual MV (+X right, +Y down), rejects BlendShape
+ // collapses and excessive residuals, and gates against the main scene depth
+ // buffer to discard alpha-cutout holes and foreground-occluded pixels.
+ 
+ #extension GL_EXT_samplerless_texture_functions : enable
++#extension GL_KHR_memory_scope_semantics : require
+ 
+ #define FLAG_FLIP_Y       (1u << 0)
+ #define FLAG_REVERSED_Z   (1u << 1)
+@@ -32,12 +33,24 @@ layout(push_constant) uniform push_t {
+   float maxLocalJump;
+   float depthTol;
+   float maxResidual;
+-  uint  pad0;
+-  uint  pad1;
++  uint  absoluteXY;
++  uint  collectStats;
+   uint  pad2;
+ } p;
+ 
+-layout(location = 0) in vec4 inPrevStaticClip;
++// Counts fragment invocations before discard, including overdraw, not unique pixels.
++layout(set = 0, binding = 2, std430) queuefamilycoherent buffer stats_t {
++  uvec4 bbox[2];
++  uint rejected[4];
++} stats;
++
++void rejectFragment(uint reason) {
++  if (p.collectStats != 0u)
++    atomicAdd(stats.rejected[reason], 1u, gl_ScopeQueueFamily, gl_StorageSemanticsNone, gl_SemanticsRelaxed);
++  discard;
++}
++
++layout(location = 0) in vec4 inOriginClip;
+ layout(location = 1) in vec4 inPrevDynClip;
+ layout(location = 2) in float inJumpFlag;
+ 
+@@ -121,18 +134,20 @@ float sampleSceneDepth(uint ix, uint iy) {
+ 
+ void main() {
+   if (inJumpFlag > 0.0)
+-    discard;
++    rejectFragment(0u);
+ 
+-  if (inPrevStaticClip.w <= 1e-5 || inPrevDynClip.w <= 1e-5)
+-    discard;
++  if (inOriginClip.w <= 1e-5 || inPrevDynClip.w <= 1e-5)
++    rejectFragment(1u);
+ 
+   float ySign = ((p.flags & FLAG_FLIP_Y) != 0u) ? 1.0 : -1.0;
+-  vec2 prevStaticScr = vec2(inPrevStaticClip.x, ySign * inPrevStaticClip.y) / inPrevStaticClip.w;
+-  vec2 prevDynScr    = vec2(inPrevDynClip.x,    ySign * inPrevDynClip.y)    / inPrevDynClip.w;
+-  vec2 residualMv    = prevStaticScr - prevDynScr;
++  // Interpolate both endpoints identically. Using gl_FragCoord here would
++  // introduce subpixel rasterization error even for a stationary avatar.
++  vec2 origin = vec2(inOriginClip.x, ySign * inOriginClip.y) / inOriginClip.w;
++  vec2 prevDynScr = vec2(inPrevDynClip.x, ySign * inPrevDynClip.y) / inPrevDynClip.w;
++  vec2 motion = origin - prevDynScr;
+ 
+-  if (any(isnan(residualMv)) || any(isinf(residualMv)) || length(residualMv) > p.maxResidual)
+-    discard;
++  if (any(isnan(motion)) || any(isinf(motion)) || length(motion) > p.maxResidual)
++    rejectFragment(2u);
+ 
+   int rawX = int(gl_FragCoord.x) - int(p.dstEye * p.dstW);
+   int rawY = int(gl_FragCoord.y);
+@@ -146,7 +161,7 @@ void main() {
+   float absTol = min(0.02, p.depthTol);
+   float tol = max(absTol, p.depthTol * min(zScene, zReplay));
+   if (abs(zReplay - zScene) > tol)
+-    discard;
++    rejectFragment(3u);
+ 
+-  outMv = vec4(residualMv, 1.0, 0.0);
++  outMv = vec4(motion, 1.0, 0.0);
+ }
+diff --git a/src/dxvk/shaders/dxvk_wivrn_mv_replay_vert.vert b/src/dxvk/shaders/dxvk_wivrn_mv_replay_vert.vert
+index c7feb74..7eadfa1 100644
+--- a/src/dxvk/shaders/dxvk_wivrn_mv_replay_vert.vert
++++ b/src/dxvk/shaders/dxvk_wivrn_mv_replay_vert.vert
+@@ -1,9 +1,10 @@
+ #version 450
+ 
+ // Replays tagged VRChat Avatar geometry at low resolution to compute
+-// perspective-correct residual motion vectors:
+-//   dMV = scr(VP_{t-1} * M_t * v_t) - scr(VP_{t-1} * M_{t-1} * v_{t-1})
+-// Outputs undivided clip-space prevStaticClip and prevDynClip for hardware
++// perspective-correct per-pixel motion vectors:
++//   residual = scr(VP_{t-1} * M_t * v_t) - scr(VP_{t-1} * M_{t-1} * v_{t-1})
++//   absolute = scr(VP_t * M_t * v_t) - scr(VP_{t-1} * M_{t-1} * v_{t-1})
++// Outputs undivided clip-space positions for hardware
+ // perspective-correct interpolation in the fragment shader.
+ 
+ #define FLAG_FLIP_Y (1u << 0)
+@@ -33,15 +34,15 @@ layout(push_constant) uniform push_t {
+   float maxLocalJump;
+   float depthTol;
+   float maxResidual;
+-  uint  pad0;
+-  uint  pad1;
++  uint  absoluteXY;
++  uint  collectStats;
+   uint  pad2;
+ } p;
+ 
+ layout(location = 0) in vec3 inCurPos;
+ layout(location = 1) in vec3 inPrevPos;
+ 
+-layout(location = 0) out vec4 outPrevStaticClip;
++layout(location = 0) out vec4 outOriginClip;
+ layout(location = 1) out vec4 outPrevDynClip;
+ layout(location = 2) out float outJumpFlag;
+ 
+@@ -50,7 +51,7 @@ void main() {
+   float ySign = ((p.flags & FLAG_FLIP_Y) != 0u) ? 1.0 : -1.0;
+ 
+   vec4 curClip = d.curMvp * vec4(inCurPos, 1.0);
+-  outPrevStaticClip = d.prevStaticMvp * vec4(inCurPos, 1.0);
++  outOriginClip = p.absoluteXY != 0u ? curClip : d.prevStaticMvp * vec4(inCurPos, 1.0);
+   outPrevDynClip    = d.prevDynMvp    * vec4(inPrevPos, 1.0);
+ 
+   bool badPos = any(isnan(inCurPos)) || any(isinf(inCurPos))

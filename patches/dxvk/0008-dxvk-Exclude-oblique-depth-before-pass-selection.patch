@@ -1,0 +1,98 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: vrchat-dfr-linux contributors <vrchat-dfr-linux@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 21:14:00 +0900
+Subject: [dxvk] Exclude oblique depth before WiVRn pass selection
+
+A mirror can win the resolution or draw count heuristic before the main
+scene is rendered. It can also replace the scene staged before a clear.
+Reject detected oblique projections before either comparison, keeping
+forced pass selection available for diagnostics. Count skipped passes.
+
+---
+diff --git a/src/dxvk/dxvk_wivrn_depth.cpp b/src/dxvk/dxvk_wivrn_depth.cpp
+index 57b47cf..1ec2891 100644
+--- a/src/dxvk/dxvk_wivrn_depth.cpp
++++ b/src/dxvk/dxvk_wivrn_depth.cpp
+@@ -735,6 +735,7 @@ namespace dxvk {
+ 
+     const uint32_t dw = depthWritesFor(pass.image.ptr());
+     const uint64_t area = uint64_t(pass.extent.width) * pass.extent.height * pass.layers;
++    const auto* track = findTrack(pass.image.ptr());
+     bool promote;
+ 
+     if (m_config.forcePass >= 0) {
+@@ -749,28 +750,26 @@ namespace dxvk {
+       if (!pass.colorMatches || dw == 0u)
+         return;
+ 
++      // Oblique depth requires the full projection to unproject. WVD1 only
++      // carries near/far, so keep these passes out of both live and pre-clear
++      // selection, even if a mirror renders first or has a larger target.
++      // Later draws on the same image may not bind the stereo constants.
++      const auto& pose = !pass.pose.valid && track ? track->pose : pass.pose;
++      if (pose.valid && (pose.poseFlags & wivrn_depth::PoseFlagObliqueProj)) {
++        m_statObliqueSkipped++;
++        return;
++      }
++
+       promote = !m_candidate.dirty
+       || area > m_candidateArea
+       || (area == m_candidateArea
+           && (m_candidate.image == pass.image || dw >= m_candidateDepthWrites / 4u));
+-
+-      // Mirror guard: never let an oblique projection overwrite a non-oblique main pass
+-      // of the same resolution on a different depth image.
+-      if (promote && m_candidate.dirty && area == m_candidateArea && m_candidate.image != pass.image) {
+-        const bool candGood = m_candidate.pose.valid
+-          && !(m_candidate.pose.poseFlags & wivrn_depth::PoseFlagObliqueProj);
+-        const bool passOblique = pass.pose.valid
+-          && (pass.pose.poseFlags & wivrn_depth::PoseFlagObliqueProj);
+-        if (candGood && passOblique)
+-          promote = false;
+-      }
+     }
+ 
+     if (!promote)
+       return;
+ 
+     bool reversedZ = pass.reversedZ;
+-    const auto* track = findTrack(pass.image.ptr());
+ 
+     if (track && track->hasClearHint)
+       reversedZ = track->reversedZ;
+@@ -1907,6 +1906,7 @@ namespace dxvk {
+       "captured=", captured, "\n",
+       "published=", published, "\n",
+       "pre_clear=", preClear, "\n",
++      "oblique_skipped=", m_statObliqueSkipped, "\n",
+       "draw_clear=", m_statDrawClear, "\n",
+       "submit=", submit, "\n",
+       "dropped=", dropped, "\n",
+@@ -2085,6 +2085,7 @@ namespace dxvk {
+         " submit=", m_statSubmit,
+         " pose_hits(cache/cold/split/miss)=",
+         m_statPoseCacheHit, "/", m_statPoseColdHit, "/", m_statPoseSplitHit, "/", m_statPoseMiss,
++        " oblique_skipped=", m_statObliqueSkipped,
+         " avatar_mv(sh/dr/rep/skip/amb)=",
+         dxvkWivrnAvatarShaderCount(), "/", m_statAvatarDraws, "/", m_statAvatarReplayed,
+         "/", m_statAvatarSkipped, "/", m_statAvatarAmbiguous,
+@@ -2101,6 +2102,7 @@ namespace dxvk {
+       m_statPoseColdHit = 0u;
+       m_statPoseSplitHit = 0u;
+       m_statPoseMiss = 0u;
++      m_statObliqueSkipped = 0u;
+       m_statAvatarDraws = 0u;
+       m_statAvatarReplayed = 0u;
+       m_statAvatarSkipped = 0u;
+diff --git a/src/dxvk/dxvk_wivrn_depth.h b/src/dxvk/dxvk_wivrn_depth.h
+index a884a11..e2cb837 100644
+--- a/src/dxvk/dxvk_wivrn_depth.h
++++ b/src/dxvk/dxvk_wivrn_depth.h
+@@ -535,6 +535,7 @@ namespace dxvk {
+     uint32_t                  m_statPoseColdHit = 0u;
+     uint32_t                  m_statPoseSplitHit = 0u;
+     uint32_t                  m_statPoseMiss = 0u;
++    uint32_t                  m_statObliqueSkipped = 0u;
+     uint32_t                  m_statAvatarDraws = 0u;
+     uint32_t                  m_statAvatarReplayed = 0u;
+     uint32_t                  m_statAvatarSkipped = 0u;

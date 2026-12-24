@@ -1,3 +1,14 @@
+# VRChat 实验性appsw串流
+本项目仍然处于实验阶段，虽然它在我的配置上表现良好，但显然还需要更广泛的测试。
+本项目是https://github.com/yuzu-w/WiVRn/tree/spacewarp-experimental的配套，独立使用的情况下追加的功能不会生效。
+
+## 主要功能
+在上游的基础上增加了深度以及一部分运动向量的获取，搭配 https://github.com/yuzu-w/WiVRn/tree/spacewarp-experimental 可以实现在支持的设备上启用AppSW来实现帧外推。
+⚠️目前仅支持VRChat
+
+## 实现途径，特性等，环境变量配置等
+记载于docs/wivrn-depth-export.md
+
 # OpenXR + DXVK Gaze-Driven VRS
 
 Gaze-driven variable rate shading (dynamic foveated rendering) for VRChat on
@@ -44,7 +55,7 @@ multiple foveation spots. These are the tested values, not universal
 requirements.
 
 > [!WARNING]
-> Use at your own risk. This is an unofficial modification, not endorsed by or affiliated with VRChat, DXVK or any OpenXR runtime. It runs the game with modified `d3d11.dll` and `dxgi.dll`, and VRChat's rules or anti-cheat may treat modified clients differently. I haven't verified how.  
+> Use at your own risk. This is an unofficial modification, not endorsed by or affiliated with VRChat, DXVK or any OpenXR runtime. It runs the game with modified `d3d11.dll` and `dxgi.dll`, and VRChat's rules or anti-cheat may treat modified clients differently. I haven't verified how.
 > I also recommend against using MSAA/Anti-Aliasing in VRChat with this, as increasing the MSAA sample count can limit the maximum VRS coarse rate available on some GPUs. For better image quality, use a higher render resolution instead.
 
 ## Install
@@ -64,11 +75,9 @@ The copy's Steam name is the source's name plus `-dfr`, here
 tool for the game. `proton.py uninstall GE-Proton11-12` deletes the copy again.
 Both commands take the source or the copy.
 
-The DLLs must come from the DXVK commit the Proton build ships. `build
---proton` reads that commit from the Proton build and builds for it. The
+The DLLs must come from the DXVK commit the Proton build ships. `build --proton` reads that commit from the Proton build and builds for it. The
 installer picks the matching build from `dist/` and refuses any other, unless
-you pass `--force`. A release zip, installed with `--dxvk-from
-./dxvk-gaze-vrs.zip`, has DLLs for one DXVK commit and fits few Proton builds.
+you pass `--force`. A release zip, installed with `--dxvk-from ./dxvk-gaze-vrs.zip`, has DLLs for one DXVK commit and fits few Proton builds.
 
 GE-Proton and proton-cachyos add their own patches to DXVK. For those two,
 `build --proton` fetches the DXVK patches of that release from its repository
@@ -78,8 +87,7 @@ only such a build for it. `scripts/build-dxvk.sh --proton DIR --plain` leaves
 those patches out. Other Proton builds get the upstream commit plus the gaze
 patches.
 
-When Steam updates the Proton build, the copy stays as it was. `proton.py
-doctor` reports that, and `proton.py install --refresh NAME` makes the copy
+When Steam updates the Proton build, the copy stays as it was. `proton.py doctor` reports that, and `proton.py install --refresh NAME` makes the copy
 again.
 
 `scripts/proton.py doctor [APPID]` checks the Proton build that Steam uses for
@@ -127,12 +135,10 @@ dfrctl launch-options                                             # prints the l
 
 Steam launch options then look like this (a plain Linux path is fine):
 
-    DXVK_GAZE_VRS=1 DXVK_GAZE_CONFIG=/home/you/.config/vrchat-dfr/dfr.conf %command%
-
+DXVK_GAZE_VRS=1 DXVK_GAZE_CONFIG=/home/you/.config/vrchat-dfr/dfr.conf %command%
 The old way still works and gives the same result, without live tuning:
 
-    DXVK_GAZE_VRS=1 DXVK_GAZE_FMT=97 DXVK_GAZE_FLIP_Y=1 DXVK_GAZE_FULL_AREA=45 DXVK_GAZE_MID_AREA=65 DXVK_GAZE_COARSE=auto %command%
-
+DXVK_GAZE_VRS=1 DXVK_GAZE_FMT=97 DXVK_GAZE_FLIP_Y=1 DXVK_GAZE_FULL_AREA=45 DXVK_GAZE_MID_AREA=65 DXVK_GAZE_COARSE=auto %command%
 Both can be combined: the `DXVK_GAZE_*` variables are the defaults, and the
 config file overrides them key by key. See
 [`config/dfr.conf.example`](config/dfr.conf.example).
@@ -151,7 +157,6 @@ dfrctl on
 dfrctl status                         # is it actually foveating right now?
 dfrctl keys                           # every setting and its range
 ```
-
 `dfrctl status` reads a small status file that DXVK writes next to the config
 once a second, and checks the bridge's heartbeat:
 
@@ -169,7 +174,6 @@ DXVK:   running
         texel=8x8
 Bridge: running, gaze L=(0.512, 0.487) R=(0.488, 0.487)
 ```
-
 `foveated_passes_per_s=0` with `candidate_passes_per_s>0` means a pass was
 found but there is no usable gaze; `candidate_passes_per_s=0` means no render
 pass matches `fmt` / `samples` / `minsize`.
@@ -191,8 +195,7 @@ behaviour of dropping to full rate at once.
 
 Verify the shared-memory file exists while a session is up:
 
-    ls -l /dev/shm/vrchat_dfr_gaze
-
+ls -l /dev/shm/vrchat_dfr_gaze
 The shared format is versioned and incompatible with the `wivrn_gaze`
 export of earlier versions. DXVK treats invalid data, or a heartbeat stopped
 for 100 ms, as tracking loss (see above). It waits for a sequence change before accepting a
@@ -206,7 +209,6 @@ both to the host and Proton, for example a directory under your home:
 mkdir -p "$HOME/.cache/vrchat-dfr"
 ./dist/gaze/openxr-gaze-bridge --file "$HOME/.cache/vrchat-dfr/gaze" --verbose
 ```
-
 Set `DXVK_GAZE_FILE` to the same path in VRChat's launch options, either as a
 Linux path (`/home/you/.cache/vrchat-dfr/gaze`) or as a Wine path
 (`'Z:\home\you\.cache\vrchat-dfr\gaze'`). Both processes must see the same
@@ -219,35 +221,35 @@ Every row except the first two and `DXVK_GAZE_FILE` can also be set in the
 config file, under the name without `DXVK_GAZE_` in lower case (`full_area`,
 `flip_y`, ...), and changed while the game runs.
 
-| Variable | Purpose |
-|---|---|
-| `DXVK_GAZE_VRS=1` | Master switch, read once at start-up. Without it no gaze code runs |
-| `DXVK_GAZE_CONFIG` | Config file to watch (Linux or Wine path). Also enables the status file |
-| `enabled` (config file only) | `0` renders at full rate until set back to `1` |
-| `DXVK_GAZE_HOLD_MS` | Keep the last gaze this long on tracking loss (default 500) |
-| `DXVK_GAZE_FALLBACK` | After the hold: `off` = full rate (default), `center` = foveate around the eye centre |
-| `DXVK_GAZE_FMT=97` | Restrict to the RGBA16F scene pass |
-| `DXVK_GAZE_FLIP_Y=1` | Flip scene-pass Y |
-| `DXVK_GAZE_FULL_AREA` | Percent of the eye image that renders at full rate |
-| `DXVK_GAZE_MID_AREA` | Percent rendered at full rate or at `MID`; beyond it uses `COARSE` |
-| `DXVK_GAZE_MID` | Rate of the ring between `FULL_AREA` and `MID_AREA`: `auto` (default: 2x2, or `COARSE` where that is finer), `1x1`, `2x1`, `1x2` or `2x2`. Never coarser than `COARSE` |
-| `DXVK_GAZE_R1` / `R2` | Inner / outer radius of the sharp region |
-| `DXVK_GAZE_COARSE` | Outer shading rate: `auto` (coarsest the GPU supports), `2x2`, `4x4`, ... or a raw rate code. Clamped to what the GPU supports |
-| `DXVK_GAZE_DEBUG=1` | Pass/gaze diagnostics |
-| `DXVK_GAZE_DOT=1` | Draw dots at the gaze position used by the displayed VRS image, including upload latency (SBS only) |
-| `DXVK_GAZE_SWAP_EYES=1` | Swap per-eye gaze data |
-| `DXVK_GAZE_GAIN_Y` | Scale vertical gaze offset around center |
-| `DXVK_GAZE_FLIPX_L/R`, `FLIPY_L/R` | Force per-eye X/Y flip |
-| `DXVK_GAZE_FAKE=x/y/circle/fixed/grid` | Synthetic gaze modes |
-| `DXVK_GAZE_SIZE=WxH`, `SAMPLES` | Force size / sample count |
-| `DXVK_GAZE_NEED_DEPTH` | Require a depth attachment and active depth test or write (default 1) |
-| `DXVK_GAZE_DRAW_FILTER` | Promote passes from stereo draw viewports and shade other draws at 1x1 (default 1) |
-| `DXVK_GAZE_FILE` | Override the gaze file path (Linux or Wine path), read once at start-up |
+
+| Variable                               | Purpose                                                                                                                                                               |
+| -------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `DXVK_GAZE_VRS=1`                      | Master switch, read once at start-up. Without it no gaze code runs                                                                                                    |
+| `DXVK_GAZE_CONFIG`                     | Config file to watch (Linux or Wine path). Also enables the status file                                                                                               |
+| `enabled` (config file only)           | `0` renders at full rate until set back to `1`                                                                                                                        |
+| `DXVK_GAZE_HOLD_MS`                    | Keep the last gaze this long on tracking loss (default 500)                                                                                                           |
+| `DXVK_GAZE_FALLBACK`                   | After the hold:`off` = full rate (default), `center` = foveate around the eye centre                                                                                  |
+| `DXVK_GAZE_FMT=97`                     | Restrict to the RGBA16F scene pass                                                                                                                                    |
+| `DXVK_GAZE_FLIP_Y=1`                   | Flip scene-pass Y                                                                                                                                                     |
+| `DXVK_GAZE_FULL_AREA`                  | Percent of the eye image that renders at full rate                                                                                                                    |
+| `DXVK_GAZE_MID_AREA`                   | Percent rendered at full rate or at`MID`; beyond it uses `COARSE`                                                                                                     |
+| `DXVK_GAZE_MID`                        | Rate of the ring between`FULL_AREA` and `MID_AREA`: `auto` (default: 2x2, or `COARSE` where that is finer), `1x1`, `2x1`, `1x2` or `2x2`. Never coarser than `COARSE` |
+| `DXVK_GAZE_R1` / `R2`                  | Inner / outer radius of the sharp region                                                                                                                              |
+| `DXVK_GAZE_COARSE`                     | Outer shading rate:`auto` (coarsest the GPU supports), `2x2`, `4x4`, ... or a raw rate code. Clamped to what the GPU supports                                         |
+| `DXVK_GAZE_DEBUG=1`                    | Pass/gaze diagnostics                                                                                                                                                 |
+| `DXVK_GAZE_DOT=1`                      | Draw dots at the gaze position used by the displayed VRS image, including upload latency (SBS only)                                                                   |
+| `DXVK_GAZE_SWAP_EYES=1`                | Swap per-eye gaze data                                                                                                                                                |
+| `DXVK_GAZE_GAIN_Y`                     | Scale vertical gaze offset around center                                                                                                                              |
+| `DXVK_GAZE_FLIPX_L/R`, `FLIPY_L/R`     | Force per-eye X/Y flip                                                                                                                                                |
+| `DXVK_GAZE_FAKE=x/y/circle/fixed/grid` | Synthetic gaze modes                                                                                                                                                  |
+| `DXVK_GAZE_SIZE=WxH`, `SAMPLES`        | Force size / sample count                                                                                                                                             |
+| `DXVK_GAZE_NEED_DEPTH`                 | Require a depth attachment and active depth test or write (default 1)                                                                                                 |
+| `DXVK_GAZE_DRAW_FILTER`                | Promote passes from stereo draw viewports and shade other draws at 1x1 (default 1)                                                                                    |
+| `DXVK_GAZE_FILE`                       | Override the gaze file path (Linux or Wine path), read once at start-up                                                                                               |
 
 For a debug run with `PROTON_LOG=1`:
 
-    grep -a "passes in last" -A8 ~/steam-438100.log | tail -24
-
+grep -a "passes in last" -A8 ~/steam-438100.log | tail -24
 ### Choosing the sharp area
 
 `DXVK_GAZE_FULL_AREA` and `DXVK_GAZE_MID_AREA` are percentages of one eye's
@@ -290,7 +292,6 @@ bash scripts/dev-container.sh check master GE-Proton11-12   # do the patches app
 bash scripts/dev-container.sh e2e --bench           # time per frame with VRS off and on
 bash scripts/dev-container.sh rm                    # delete the images and the work volume
 ```
-
 The end-to-end test and the benchmark need a Vulkan driver with
 `VK_KHR_fragment_shading_rate`, which Mesa's software driver lacks. The
 script passes the GPU render node into the container for them, and they use
@@ -306,7 +307,6 @@ bash scripts/test-gaze-bridge.sh    # projection, IPC, settings, map worker, sim
 bash scripts/test-dxvk-e2e.sh       # the built DLLs under Wine on a real GPU, with validation layers
 bash scripts/test-wivrn-depth-e2e.sh # WiVRn depth export under Wine, against a stand-in WiVRn server
 ```
-
 `DXVK_WORK_DIR`, `DXVK_OUTPUT_DIR` and `DXVK_BUILD_JOBS` override the DXVK
 build clone, output path and parallel job count (default 4). `CXX` and
 `GAZE_OUTPUT_DIR` override the bridge compiler and output directory.
@@ -319,7 +319,6 @@ bash scripts/dxvk-patches.sh apply    # dxvk/ on branch dfr: pinned commit + pat
 bash scripts/dxvk-patches.sh export   # rewrite patches/dxvk from those commits
 bash scripts/dev-container.sh check master  # do the patches still apply to upstream?
 ```
-
 A DLL's version string names its base commit and this repository's revision,
 for example `v3.1.1-174-gf8637768-dfr.90f053c`, or
 `v3.1.1-174-gf8637768-GE-Proton11-12-dfr.90f053c` for a build with GE-Proton's
@@ -327,8 +326,7 @@ patches. DXVK prints it at the start of its log.
 
 For extension enumeration without opening a session, use
 `./build/openxr-gaze-probe`. Add `--seconds 15` to that probe to inspect raw
-tracking state. For the new publisher, `./dist/gaze/openxr-gaze-bridge
---seconds 15 --verbose` exercises gaze-to-UV conversion and shared-memory output.
+tracking state. For the new publisher, `./dist/gaze/openxr-gaze-bridge --seconds 15 --verbose` exercises gaze-to-UV conversion and shared-memory output.
 Both timed commands return 1 if no valid sample was observed.
 
 See [architecture](docs/architecture.md) for the protocol and failure behavior,
@@ -337,26 +335,25 @@ OpenVR / existing-session route and its unresolved integration questions.
 
 ## Architecture
 
-    Eye tracking
-          |
-          v
-    Unmodified OpenXR runtime
-          |
-          v
-    openxr-gaze-bridge (Linux headless process)
-          |
-          v
-    /dev/shm/vrchat_dfr_gaze (versioned shared memory)
-          |
-          v
-    DXVK (via Wine path)
-          |
-          v
-    VK_KHR_fragment_shading_rate
-          |
-          v
-     VRChat scene pass
-
+Eye tracking
+      |
+      v
+Unmodified OpenXR runtime
+      |
+      v
+openxr-gaze-bridge (Linux headless process)
+      |
+      v
+/dev/shm/vrchat_dfr_gaze (versioned shared memory)
+      |
+      v
+DXVK (via Wine path)
+      |
+      v
+VK_KHR_fragment_shading_rate
+      |
+      v
+ VRChat scene pass
 ## Notes
 
 - `fmt=97` and `FLIP_Y=1` are the values that work for VRChat; other
@@ -368,4 +365,5 @@ OpenVR / existing-session route and its unresolved integration questions.
   `0cfe0898`.
 
 ## Demo with overexadurated values and gaze dot enabled
+
 [Google drive link](https://drive.google.com/file/d/1OabrqSbzjEp96AFs6StbJrUAcHWSyMiQ/view?usp=sharing)

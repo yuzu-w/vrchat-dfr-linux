@@ -1,0 +1,380 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: vrchat-dfr-linux contributors <vrchat-dfr-linux@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 02:33:00 +0900
+Subject: [dxvk] Isolate avatar replay by stereo camera
+
+Attach the verified pass camera to tagged draws after pose resolution.
+Before duplicate detection and history updates, exclude foreign cameras
+that share the winning depth attachment. Preserve same-view passes and
+legacy replay for unverified poses.
+
+Use consistent VRChat screen positions as a soft near/far tiebreaker
+between verified poses, including cold starts. Preserve force-pass and
+camera guard controls. Report filtered draws on winning captures only.
+
+---
+diff --git a/src/dxvk/dxvk_context.cpp b/src/dxvk/dxvk_context.cpp
+index 973c64d..d66ee3d 100644
+--- a/src/dxvk/dxvk_context.cpp
++++ b/src/dxvk/dxvk_context.cpp
+@@ -1586,7 +1586,7 @@ namespace dxvk {
+     if (this->commitGraphicsState<Indexed, false>()) {
+       if constexpr (Indexed) {
+         if (unlikely(m_wivrnDepth && (m_wivrnDepth->wantsAvatarMvRecord()
+-                                   || m_wivrnDepth->wantsAvatarCameraDiagnostics()))) {
++                                   || m_wivrnDepth->wantsAvatarCameraData()))) {
+           const auto& vs = m_state.gp.shaders.vs;
+           if (unlikely(vs != nullptr && vs->hasAvatarMvInfo()))
+             this->wivrnAvatarMvRecordDraws(count, draws);
+@@ -5422,7 +5422,7 @@ namespace dxvk {
+ 
+     // Observe tagged draws even for small mirror targets excluded by the
+     // depth selector. No readback or change to the replay eligibility rules.
+-    if (info.hasCameraGlobals && m_wivrnDepth->wantsAvatarCameraDiagnostics()) {
++    if (info.hasCameraGlobals && m_wivrnDepth->wantsAvatarCameraData()) {
+       std::array<float, 13> values = {};
+       size_t copied = 0;
+       for (size_t i = 0; i < info.cameraFields.size(); i++) {
+diff --git a/src/dxvk/dxvk_wivrn_avatar_mv.cpp b/src/dxvk/dxvk_wivrn_avatar_mv.cpp
+index 1a5e5c2..a804f01 100644
+--- a/src/dxvk/dxvk_wivrn_avatar_mv.cpp
++++ b/src/dxvk/dxvk_wivrn_avatar_mv.cpp
+@@ -160,6 +160,41 @@ namespace dxvk {
+   }
+ 
+ 
++  bool DxvkWivrnAvatarCamera::conflictsWith(const DxvkWivrnAvatarCamera& winner) const {
++    // Missing or unverified poses keep legacy replay. Compare camera centres
++    // in world units scaled by virtual IPD, and the right/up basis for turns
++    // at a fixed position. Allow slight jitter across same-view subpasses.
++    if (ipd <= 0.f || winner.ipd <= 0.f)
++      return false;
++    if (oblique != winner.oblique)
++      return true;
++
++    float distanceSq = 0.f;
++    for (uint32_t i = 0; i < 3; i++) {
++      float d = origin[i] - winner.origin[i];
++      distanceSq += d * d;
++    }
++    if (distanceSq > 0.25f * winner.ipd * winner.ipd)
++      return true;
++    for (uint32_t axis = 0; axis < 2; axis++) {
++      float dot = 0.f;
++      for (uint32_t i = 0; i < 3; i++)
++        dot += axes[axis][i] * winner.axes[axis][i];
++      if (dot < 0.999f)
++        return true;
++    }
++    return false;
++  }
++
++
++  void DxvkWivrnAvatarMv::finishPass(uint32_t passIdx, const DxvkWivrnAvatarCamera& camera) {
++    // A short pass can resolve its pose only after the last draw. Recorded
++    // draws for the just-completed pass are contiguous at the tail.
++    for (auto i = m_recordedDraws.rbegin(); i != m_recordedDraws.rend() && i->passIdx == passIdx; ++i)
++      i->camera = camera;
++  }
++
++
+   void DxvkWivrnAvatarMv::discardDrawsForImage(const DxvkImage* depthImage) {
+     if (!depthImage || m_recordedDraws.empty())
+       return;
+@@ -502,6 +537,7 @@ namespace dxvk {
+ 
+   void DxvkWivrnAvatarMv::prepareDispatch(
+     const DxvkImage*                targetDepthImage,
++    const DxvkWivrnAvatarCamera&    camera,
+           uint32_t                  dstWidth,
+           uint32_t                  dstHeight,
+           bool                      isMsaa,
+@@ -522,8 +558,15 @@ namespace dxvk {
+     std::vector<uint32_t> matchingIndices;
+     matchingIndices.reserve(m_recordedDraws.size());
+     for (uint32_t i = 0u; i < m_recordedDraws.size(); i++) {
+-      if (m_recordedDraws[i].depthImage == targetDepthImage)
+-        matchingIndices.push_back(i);
++      const auto& draw = m_recordedDraws[i];
++      if (draw.depthImage != targetDepthImage)
++        continue;
++      // Filter before duplicate detection, vertex pooling and history updates.
++      if (draw.camera.conflictsWith(camera)) {
++        out.pendingCommit.otherCameraDraws++;
++        continue;
++      }
++      matchingIndices.push_back(i);
+     }
+ 
+     if (matchingIndices.empty())
+diff --git a/src/dxvk/dxvk_wivrn_avatar_mv.h b/src/dxvk/dxvk_wivrn_avatar_mv.h
+index c2ff039..7bc3347 100644
+--- a/src/dxvk/dxvk_wivrn_avatar_mv.h
++++ b/src/dxvk/dxvk_wivrn_avatar_mv.h
+@@ -34,7 +34,18 @@ namespace dxvk {
+   /**
+    * \brief CPU snapshot of one tagged Avatar draw (captured inside drawIndexed)
+    */
++  struct DxvkWivrnAvatarCamera {
++    float origin[3] = {};
++    float axes[2][3] = {};
++    float ipd = 0.f; // zero when the pass did not yield a verified stereo view
++    bool oblique = false;
++
++    bool conflictsWith(const DxvkWivrnAvatarCamera& winner) const;
++  };
++
+   struct DxvkWivrnAvatarRecordedDraw {
++    uint32_t passIdx = ~0u;
++    DxvkWivrnAvatarCamera camera;
+     const DxvkImage* depthImage = nullptr;
+     DxvkBufferSlice  ibSlice;
+     VkIndexType      ibType = VK_INDEX_TYPE_UINT32;
+@@ -200,6 +211,7 @@ namespace dxvk {
+       DxvkWivrnAvatarVbPoolKey  key;
+     };
+ 
++    uint32_t                   otherCameraDraws = 0u;
+     uint64_t                   frameId = 0u;
+     std::vector<SubmeshUpdate> submeshUpdates;
+     std::vector<PoolUpdate>    poolUpdates;
+@@ -308,6 +320,7 @@ namespace dxvk {
+      * \brief Appends a CPU snapshot of one Avatar draw (zero RP break)
+      */
+     void recordDraw(DxvkWivrnAvatarRecordedDraw&& draw);
++    void finishPass(uint32_t passIdx, const DxvkWivrnAvatarCamera& camera);
+ 
+     /**
+      * \brief Drops recorded draws tied to a cleared depth image
+@@ -329,6 +342,7 @@ namespace dxvk {
+      */
+     void prepareDispatch(
+       const DxvkImage*                targetDepthImage,
++      const DxvkWivrnAvatarCamera&    camera,
+             uint32_t                  dstWidth,
+             uint32_t                  dstHeight,
+             bool                      isMsaa,
+diff --git a/src/dxvk/dxvk_wivrn_depth.cpp b/src/dxvk/dxvk_wivrn_depth.cpp
+index 2ac312d..1fea030 100644
+--- a/src/dxvk/dxvk_wivrn_depth.cpp
++++ b/src/dxvk/dxvk_wivrn_depth.cpp
+@@ -76,6 +76,19 @@ namespace dxvk {
+     }
+ 
+ 
++    DxvkWivrnAvatarCamera avatarCamera(const wivrn_depth::StereoPoseResult& pose) {
++      DxvkWivrnAvatarCamera result;
++      if (pose.valid && (pose.poseFlags & wivrn_depth::PoseFlagVerifiedByVP)) {
++        result.ipd = pose.ipdWorld;
++        result.oblique = (pose.poseFlags & wivrn_depth::PoseFlagObliqueProj) != 0;
++        leftEyePosition(pose, result.origin);
++        for (uint32_t axis = 0; axis < 2; axis++)
++          std::copy_n(&pose.viewMatrix[0][4 * axis], 3, result.axes[axis]);
++      }
++      return result;
++    }
++
++
+     bool isBetterPassPose(
+       const wivrn_depth::StereoPoseResult& cand,
+       const wivrn_depth::StereoPoseResult& cur) {
+@@ -295,6 +308,7 @@ namespace dxvk {
+     m_frameEarlySkippedAvatarDraws = 0u;
+     m_framePasses.clear();
+     m_framePassCount = 0u;
++    m_hasScreenHint = false;
+     m_activePass = ActivePass();
+     m_candidate = Candidate();
+     m_candidateArea = 0u;
+@@ -305,28 +319,44 @@ namespace dxvk {
+ 
+   void DxvkWivrnDepth::noteAvatarCamera(
+     const std::array<float, 13>* values, uint32_t count) {
+-    auto record = [values, count] (CameraDiag& diag) {
+-      auto mode = [] (float f, float upper) {
+-        return f >= 0 && f <= upper && f == std::floor(f);
+-      };
+-      if (values) {
+-        const auto& v = *values;
+-        const float q2 = v[6]*v[6] + v[7]*v[7] + v[8]*v[8] + v[9]*v[9];
+-        if (mode(v[0], 2) && mode(v[1], 3) && mode(v[2], 1)
+-         && std::abs(q2 - 1.f) < .05f
+-         && std::all_of(v.begin(), v.end(), [] (float x) { return std::isfinite(x); })) {
+-          // Flags may overlap. Zero modes are not proof of a main-eye draw.
+-          if (v[0]) diag.mirror += count;
+-          if (v[1]) diag.photo += count;
+-          if (v[2]) diag.face += count;
+-          if (!v[0] && !v[1] && !v[2]) diag.normal += count;
+-          // The eye draw after a small mirror often has no separate pass
+-          // record for that mirror. Keep the last mirror origin available.
+-          std::copy_n(v.begin(), v[0] ? v.size() : 10u, diag.last.begin());
+-          return;
++    auto mode = [] (float f, float upper) {
++      return f >= 0 && f <= upper && f == std::floor(f);
++    };
++    bool valid = false;
++    if (values) {
++      const auto& v = *values;
++      const float q2 = v[6]*v[6] + v[7]*v[7] + v[8]*v[8] + v[9]*v[9];
++      valid = mode(v[0], 2) && mode(v[1], 3) && mode(v[2], 1)
++           && std::abs(q2 - 1.f) < .05f
++           && std::all_of(v.begin(), v.end(), [] (float x) { return std::isfinite(x); });
++
++      // A custom camera can have normal modes, while screen_pos still
++      // names the HMD. Keep the range to reject conflicting observations.
++      if (valid && !v[0] && !v[1] && !v[2] && m_activePass.active
++       && m_activePass.colorMatches && m_config.cameraGuard && m_config.forcePass < 0) {
++        for (uint32_t i = 0; i < 3; i++) {
++          m_screenMin[i] = m_hasScreenHint ? std::min(m_screenMin[i], v[3+i]) : v[3+i];
++          m_screenMax[i] = m_hasScreenHint ? std::max(m_screenMax[i], v[3+i]) : v[3+i];
+         }
++        m_hasScreenHint = true;
+       }
+-      diag.invalid += count;
++    }
++
++    if (!m_config.log)
++      return;
++    auto record = [values, valid, count] (CameraDiag& diag) {
++      if (!valid) {
++        diag.invalid += count;
++        return;
++      }
++      const auto& v = *values;
++      // Flags may overlap. Zero modes are not proof of a main-eye draw.
++      if (v[0]) diag.mirror += count;
++      if (v[1]) diag.photo += count;
++      if (v[2]) diag.face += count;
++      if (!v[0] && !v[1] && !v[2]) diag.normal += count;
++      // Keep the last mirror origin even after the next main eye draw.
++      std::copy_n(v.begin(), v[0] ? v.size() : 10u, diag.last.begin());
+     };
+     record(m_cameraTotals);
+     if (m_activePass.active && m_activePass.passLogIdx < m_framePasses.size())
+@@ -769,6 +799,29 @@ namespace dxvk {
+       return a;
+     }
+ 
++    // A normal-mode screen origin is useful even on the first frame. It
++    // can only break a clear near/far tie between two verified candidates.
++    if (a && m_hasScreenHint && next.ipdWorld > 0.f && current.ipdWorld > 0.f) {
++      auto screenDistance = [this] (const wivrn_depth::StereoPoseResult& pose) {
++        float eye[3];
++        leftEyePosition(pose, eye);
++        float distSq = 0.f;
++        for (uint32_t i = 0; i < 3; i++) {
++          if (m_screenMax[i] - m_screenMin[i] > pose.ipdWorld)
++            return -1.f;
++          const float d = eye[i] - 0.5f * (m_screenMin[i] + m_screenMax[i]);
++          distSq += d * d;
++        }
++        return distSq / (pose.ipdWorld * pose.ipdWorld);
++      };
++      const float da = screenDistance(next), db = screenDistance(current);
++      if (da >= 0.f && db >= 0.f && ((da < 2.25f && db > 36.f) || (db < 2.25f && da > 36.f))) {
++        m_statScreenChoices++;
++        m_statCameraChoices++;
++        return da < db;
++      }
++    }
++
+     if (!a || !m_hasPrevCamPos || m_prevIpd <= 0.0f
+      || extent.width != m_prevSceneW || extent.height != m_prevSceneH || layers != m_prevSceneLayers
+      || std::abs(next.ipdWorld / m_prevIpd - 1.0f) > 0.05f
+@@ -821,6 +874,8 @@ namespace dxvk {
+ 
+     // Fallback scan for short passes (also runs from wivrnDepthBeforeClear()).
+     resolveActivePassPose(pass);
++    if (pass.avatarMvEligible && m_config.cameraGuard)
++      m_avatarMv.finishPass(pass.passIdx, avatarCamera(pass.pose));
+ 
+     if (pass.passLogIdx < m_framePasses.size()) {
+       const auto* img = reinterpret_cast<const DxvkImage*>(m_framePasses[pass.passLogIdx].imagePtr);
+@@ -978,6 +1033,8 @@ namespace dxvk {
+     m_statAvatarReplayed += avatarReplayed;
+     m_statAvatarSkipped += avatarSkipped;
+     m_statAvatarAmbiguous += avatarAmbiguous;
++    if (pendingCommit)
++      m_statOtherCameraDraws += pendingCommit->otherCameraDraws;
+ 
+     m_avatarDiscontinuity = false;
+     m_hasPrevSceneMeta = true;
+@@ -1192,6 +1249,7 @@ namespace dxvk {
+       if (m_avatarMv.ensureSlotBuffers(slot.mvBuffer, slot.drawDataBuf)) {
+         m_avatarMv.prepareDispatch(
+           m_candidate.image.ptr(),
++          avatarCamera(capture.pose),
+           dstW, dstH,
+           samples != VK_SAMPLE_COUNT_1_BIT,
+           reversed,
+@@ -2032,6 +2090,8 @@ namespace dxvk {
+       "camera_guard=", m_config.cameraGuard ? 1 : 0, "\n",
+       "pose_protected=", m_statPoseProtected, "\n",
+       "camera_choices=", m_statCameraChoices, "\n",
++      "screen_choices=", m_statScreenChoices, "\n",
++      "avatar_other_camera=", m_statOtherCameraDraws, "\n",
+       "oblique_skipped=", m_statObliqueSkipped, "\n",
+       "draw_clear=", m_statDrawClear, "\n",
+       "submit=", submit, "\n",
+@@ -2230,6 +2290,8 @@ namespace dxvk {
+         m_statPoseCacheHit, "/", m_statPoseColdHit, "/", m_statPoseSplitHit, "/", m_statPoseMiss,
+         " pose_protected=", m_statPoseProtected,
+         " camera_choices=", m_statCameraChoices,
++        " screen_choices=", m_statScreenChoices,
++        " avatar_other_camera=", m_statOtherCameraDraws,
+         " oblique_skipped=", m_statObliqueSkipped,
+         " avatar_mv(sh/dr/rep/skip/amb)=",
+         dxvkWivrnAvatarShaderCount(), "/", m_statAvatarDraws, "/", m_statAvatarReplayed,
+@@ -2249,6 +2311,8 @@ namespace dxvk {
+       m_statPoseMiss = 0u;
+       m_statPoseProtected = 0u;
+       m_statCameraChoices = 0u;
++      m_statScreenChoices = 0u;
++      m_statOtherCameraDraws = 0u;
+       m_statObliqueSkipped = 0u;
+       m_statAvatarDraws = 0u;
+       m_statAvatarReplayed = 0u;
+diff --git a/src/dxvk/dxvk_wivrn_depth.h b/src/dxvk/dxvk_wivrn_depth.h
+index 49f8643..9582352 100644
+--- a/src/dxvk/dxvk_wivrn_depth.h
++++ b/src/dxvk/dxvk_wivrn_depth.h
+@@ -234,8 +234,10 @@ namespace dxvk {
+           && m_activePass.avatarMvEligible;
+     }
+ 
+-    bool wantsAvatarCameraDiagnostics() const {
+-      return m_config.log && m_config.avatarMv && !m_failed;
++    bool wantsAvatarCameraData() const {
++      return m_config.avatarMv && !m_failed && (m_config.log
++          || (m_config.cameraGuard && m_config.pose && m_config.forcePass < 0
++           && m_activePass.active && m_activePass.colorMatches));
+     }
+ 
+     void noteAvatarCamera(const std::array<float, 13>* values, uint32_t count);
+@@ -253,6 +255,7 @@ namespace dxvk {
+     }
+ 
+     void recordAvatarDraw(DxvkWivrnAvatarRecordedDraw&& draw) {
++      draw.passIdx = m_activePass.passIdx;
+       m_avatarMv.recordDraw(std::move(draw));
+     }
+ 
+@@ -342,6 +345,9 @@ namespace dxvk {
+       std::array<float, 13> last = {};
+     };
+     CameraDiag m_cameraTotals;
++    bool m_hasScreenHint = false;
++    float m_screenMin[3] = {};
++    float m_screenMax[3] = {};
+ 
+     struct PassDiag {
+       CameraDiag camera;
+@@ -560,6 +566,8 @@ namespace dxvk {
+     uint32_t                  m_statPoseMiss = 0u;
+     uint32_t                  m_statPoseProtected = 0u;
+     uint32_t                  m_statCameraChoices = 0u;
++    uint32_t                  m_statScreenChoices = 0u;
++    uint32_t                  m_statOtherCameraDraws = 0u;
+     uint32_t                  m_statObliqueSkipped = 0u;
+     uint32_t                  m_statAvatarDraws = 0u;
+     uint32_t                  m_statAvatarReplayed = 0u;

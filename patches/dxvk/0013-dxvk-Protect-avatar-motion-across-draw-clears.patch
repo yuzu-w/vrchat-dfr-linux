@@ -1,0 +1,269 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: vrchat-dfr-linux contributors <vrchat-dfr-linux@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 03:34:00 +0900
+Subject: [dxvk] Protect avatar motion across draw clears
+
+Use direct draw shape and per-eye viewport/scissor bounds to distinguish
+possible fullscreen clears from other depth writes using ALWAYS. Keep
+the captured main scene if a smaller avatar-free tail would replace it
+after a guessed clear of the same verified camera and attachment.
+Preserve explicit depth clears and depth-image priority.
+
+---
+diff --git a/src/dxvk/dxvk_context.cpp b/src/dxvk/dxvk_context.cpp
+index d66ee3d..f49e11b 100644
+--- a/src/dxvk/dxvk_context.cpp
++++ b/src/dxvk/dxvk_context.cpp
+@@ -1583,6 +1583,23 @@ namespace dxvk {
+   void DxvkContext::drawGeneric(
+           uint32_t                  count,
+     const T*                        draws) {
++    // Inspect direct geometry once, before committing graphics state. A
++    // pre-clear capture can end the render pass and dirty that state.
++    if (unlikely(m_wivrnDepth && count && draws)) {
++      const auto& ds = m_state.dyn.depthStencilState;
++      const auto& dsv = m_state.om.renderTargets.depth.view;
++      if (dsv && ds.depthTest() && ds.depthWrite()
++       && ds.depthCompareOp() == VK_COMPARE_OP_ALWAYS
++       && m_wivrnDepth->isClearDraw(dsv->image())) {
++        uint32_t vertices;
++        if constexpr (Indexed)
++          vertices = draws[0].indexCount;
++        else
++          vertices = draws[0].vertexCount;
++        this->wivrnDepthCheckClearDraw(dsv.ptr(), vertices, draws[0].instanceCount);
++      }
++    }
++
+     if (this->commitGraphicsState<Indexed, false>()) {
+       if constexpr (Indexed) {
+         if (unlikely(m_wivrnDepth && (m_wivrnDepth->wantsAvatarMvRecord()
+@@ -6019,10 +6036,58 @@ namespace dxvk {
+   }
+ 
+ 
++  void DxvkContext::wivrnDepthCheckClearDraw(
++    const DxvkImageView*          depthView,
++          uint32_t                vertices,
++          uint32_t                instances) {
++    const auto& gp = m_state.gp;
++    const auto topology = gp.state.ia.primitiveTopology();
++    const bool simple =
++      (topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST && (vertices == 3 || vertices == 6))
++      || (topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP && (vertices == 3 || vertices == 4));
++
++    // A Unity clear can cover either one side-by-side eye or the whole
++    // attachment. Reject a clipped viewport even if its scissor is large,
++    // and vice versa. D3D viewports can have negative Vulkan height.
++    auto coversEye = [&] {
++      const auto extent = depthView->mipLevelExtent(0);
++      const float w = float(extent.width);
++      const float h = float(extent.height);
++      const bool stereo = depthView->info().layerCount == 1 && w >= h;
++      for (uint32_t i = 0; i < m_state.vp.viewportCount; i++) {
++        const auto& v = m_state.vp.viewports[i];
++        const auto& s = m_state.vp.scissorRects[i];
++        const float top = std::max(std::min(v.y, v.y + v.height), float(s.offset.y));
++        const float bottom = std::min(std::max(v.y, v.y + v.height), float(s.offset.y) + s.extent.height);
++        if (top > 0.5f || bottom < h - 0.5f)
++          continue;
++        const float left = std::max(v.x, float(s.offset.x));
++        const float right = std::min(v.x + v.width, float(s.offset.x) + s.extent.width);
++        const float eyeWidth = stereo ? w * 0.5f : w;
++        if ((left <= 0.5f && right >= eyeWidth - 0.5f)
++         || (right >= w - 0.5f && left <= w - eyeWidth + 0.5f))
++          return true;
++      }
++      return false;
++    };
++
++    if (!simple || !instances || instances > 2 || !gp.shaders.vs
++     || gp.shaders.vs->hasAvatarMvInfo() || gp.shaders.gs || gp.shaders.tcs
++     || gp.shaders.tes || !coversEye()) {
++      m_wivrnDepth->noteRejectedClearDraw();
++      return;
++    }
++
++    m_wivrnDepth->noteDrawClear();
++    this->wivrnDepthBeforeClear(depthView->image(), false, 0.f, true);
++  }
++
++
+   void DxvkContext::wivrnDepthBeforeClear(
+     const Rc<DxvkImage>&          image,
+           bool                    hasClearVal,
+-          float                   clearVal) {
++          float                   clearVal,
++          bool                    inferred) {
+     if (!m_wivrnDepth || !image)
+       return;
+ 
+@@ -6030,7 +6095,7 @@ namespace dxvk {
+ 
+     if (m_wivrnDepth->beginPreClearCapture(image, capture)) {
+       this->wivrnDepthDispatch(capture);
+-      m_wivrnDepth->stagePreClearCapture(capture);
++      m_wivrnDepth->stagePreClearCapture(capture, inferred);
+     }
+ 
+     m_wivrnDepth->onDepthCleared(image.ptr(), hasClearVal, clearVal);
+@@ -9102,21 +9167,6 @@ namespace dxvk {
+   
+   template<bool Indexed, bool Indirect, bool Resolve>
+   bool DxvkContext::commitGraphicsState() {
+-    // WiVRn depth export: Unity clears single-pass stereo depth with a
+-    // fullscreen depth test ALWAYS draw; capture the scene depth before it.
+-    // Done first, since the capture ends the render pass and dirties state.
+-    if (unlikely(m_wivrnDepth)) {
+-      const auto& wivrnDsv = m_state.om.renderTargets.depth.view;
+-      const auto& wivrnDs = m_state.dyn.depthStencilState;
+-
+-      if (wivrnDsv && wivrnDs.depthTest() && wivrnDs.depthWrite()
+-       && wivrnDs.depthCompareOp() == VK_COMPARE_OP_ALWAYS
+-       && m_wivrnDepth->isClearDraw(wivrnDsv->image())) {
+-        m_wivrnDepth->noteDrawClear();
+-        this->wivrnDepthBeforeClear(wivrnDsv->image(), false, 0.0f);
+-      }
+-    }
+-
+     if (m_flags.test(DxvkContextFlag::GpDirtyPipeline)) {
+       if (unlikely(!this->updateGraphicsPipeline()))
+         return false;
+diff --git a/src/dxvk/dxvk_context.h b/src/dxvk/dxvk_context.h
+index a5250ed..8182bdb 100644
+--- a/src/dxvk/dxvk_context.h
++++ b/src/dxvk/dxvk_context.h
+@@ -1782,10 +1782,15 @@ namespace dxvk {
+             DxvkWivrnDepthCapture&              capture,
+       const Rc<DxvkImageView>&                  depthView);
+     void wivrnDepthObserveVsCbs();
++    void wivrnDepthCheckClearDraw(
++      const DxvkImageView*          depthView,
++            uint32_t                vertices,
++            uint32_t                instances);
+     void wivrnDepthBeforeClear(
+       const Rc<DxvkImage>&          image,
+             bool                    hasClearVal,
+-            float                   clearVal);
++            float                   clearVal,
++            bool                    inferred = false);
+ 
+     template<VkPipelineBindPoint BindPoint>
+     void updatePushData();
+diff --git a/src/dxvk/dxvk_wivrn_avatar_mv.cpp b/src/dxvk/dxvk_wivrn_avatar_mv.cpp
+index a804f01..7dfa486 100644
+--- a/src/dxvk/dxvk_wivrn_avatar_mv.cpp
++++ b/src/dxvk/dxvk_wivrn_avatar_mv.cpp
+@@ -195,6 +195,15 @@ namespace dxvk {
+   }
+ 
+ 
++  bool DxvkWivrnAvatarMv::hasDrawsForView(
++    const DxvkImage* image, const DxvkWivrnAvatarCamera& camera) const {
++    return std::any_of(m_recordedDraws.begin(), m_recordedDraws.end(),
++      [&] (const DxvkWivrnAvatarRecordedDraw& draw) {
++        return draw.depthImage == image && !draw.camera.conflictsWith(camera);
++      });
++  }
++
++
+   void DxvkWivrnAvatarMv::discardDrawsForImage(const DxvkImage* depthImage) {
+     if (!depthImage || m_recordedDraws.empty())
+       return;
+diff --git a/src/dxvk/dxvk_wivrn_avatar_mv.h b/src/dxvk/dxvk_wivrn_avatar_mv.h
+index 7bc3347..cbf1a35 100644
+--- a/src/dxvk/dxvk_wivrn_avatar_mv.h
++++ b/src/dxvk/dxvk_wivrn_avatar_mv.h
+@@ -327,6 +327,8 @@ namespace dxvk {
+      */
+     void discardDrawsForImage(const DxvkImage* depthImage);
+ 
++    bool hasDrawsForView(const DxvkImage* image, const DxvkWivrnAvatarCamera& camera) const;
++
+     /**
+      * \brief Clears all temporary per-frame recorded draws (releases game buffer refs)
+      */
+diff --git a/src/dxvk/dxvk_wivrn_depth.cpp b/src/dxvk/dxvk_wivrn_depth.cpp
+index 1fea030..4c39512 100644
+--- a/src/dxvk/dxvk_wivrn_depth.cpp
++++ b/src/dxvk/dxvk_wivrn_depth.cpp
+@@ -861,6 +861,21 @@ namespace dxvk {
+     if (m_candidate.extent.width != m_staged.width || m_candidate.extent.height != m_staged.height
+      || m_candidate.layers != m_staged.layers)
+       return fallback;
++    // A small world quad may use exactly the same viewport and draw shape
++    // as a real clear. Do not let its shorter, avatar-free tail displace
++    // a populated stage from the same verified view. Explicit clears,
++    // camera changes and new scenes with their own avatar keep normal priority.
++    if (fallback && m_staged.inferredClear && m_staged.avatarDraws
++     && m_candidateDepthWrites < m_staged.depthWrites
++     && m_staged.imagePtr == reinterpret_cast<uintptr_t>(m_candidate.image.ptr())
++     && m_config.forcePass < 0 && verifiedScene(m_candidate.pose) && verifiedScene(m_staged.job.pose)) {
++      const auto camera = avatarCamera(m_candidate.pose);
++      if (!camera.conflictsWith(avatarCamera(m_staged.job.pose))
++       && !m_avatarMv.hasDrawsForView(m_candidate.image.ptr(), camera)) {
++        m_statAvatarStageKept++;
++        return false;
++      }
++    }
+     return preferCamera(m_candidate.pose, m_staged.job.pose, m_candidate.extent, m_candidate.layers, fallback);
+   }
+ 
+@@ -1328,8 +1343,9 @@ namespace dxvk {
+   }
+ 
+ 
+-  void DxvkWivrnDepth::stagePreClearCapture(DxvkWivrnDepthCapture& capture) {
++  void DxvkWivrnDepth::stagePreClearCapture(DxvkWivrnDepthCapture& capture, bool inferred) {
+     releaseStagedSlot();
++    m_staged.inferredClear = inferred;
+ 
+     m_staged.valid = true;
+     m_staged.passIdx = m_candidate.passIdx;
+@@ -2094,6 +2110,8 @@ namespace dxvk {
+       "avatar_other_camera=", m_statOtherCameraDraws, "\n",
+       "oblique_skipped=", m_statObliqueSkipped, "\n",
+       "draw_clear=", m_statDrawClear, "\n",
++      "draw_clear_rejected=", m_statRejectedClearDraw, "\n",
++      "avatar_stage_kept=", m_statAvatarStageKept, "\n",
+       "submit=", submit, "\n",
+       "dropped=", dropped, "\n",
+       "no_slot=", noSlot, "\n",
+diff --git a/src/dxvk/dxvk_wivrn_depth.h b/src/dxvk/dxvk_wivrn_depth.h
+index 9582352..e0ef436 100644
+--- a/src/dxvk/dxvk_wivrn_depth.h
++++ b/src/dxvk/dxvk_wivrn_depth.h
+@@ -206,6 +206,7 @@ namespace dxvk {
+      * \brief Counts a draw that was treated as a depth clear
+      */
+     void noteDrawClear() { m_statDrawClear++; }
++    void noteRejectedClearDraw() { m_statRejectedClearDraw++; }
+ 
+     /**
+      * \brief Diagnostics: records the depth state of a draw in the active pass
+@@ -286,7 +287,7 @@ namespace dxvk {
+     /**
+      * \brief Saves a dispatched pre-clear capture to commit on VR submit
+      */
+-    void stagePreClearCapture(DxvkWivrnDepthCapture& capture);
++    void stagePreClearCapture(DxvkWivrnDepthCapture& capture, bool inferred);
+ 
+     /**
+      * \brief Updates tracking state after a depth clear or discard
+@@ -452,6 +453,7 @@ namespace dxvk {
+     };
+ 
+     struct StagedCapture {
++      bool     inferredClear = false;
+       uint32_t passIdx = ~0u;
+       uintptr_t imagePtr = 0u;
+       bool     valid = false;
+@@ -560,6 +562,8 @@ namespace dxvk {
+     uint32_t                  m_statInactive = 0u;
+     uint32_t                  m_framePassCount = 0u;
+     uint32_t                  m_statDrawClear = 0u;
++    uint32_t                  m_statRejectedClearDraw = 0u;
++    uint32_t                  m_statAvatarStageKept = 0u;
+     uint32_t                  m_statPoseCacheHit = 0u;
+     uint32_t                  m_statPoseColdHit = 0u;
+     uint32_t                  m_statPoseSplitHit = 0u;

@@ -290,11 +290,17 @@ def install(args):
 
     dxvk_from = args.dxvk_from
     if not dxvk_from:
-        for build in sorted((REPO / "dist").glob("dxvk*"), key=lambda d: d.name.casefold()):
-            if not ((build / "d3d11.dll").is_file() and (build / "dxgi.dll").is_file()):
-                continue
+        # Multiple local iterations can share the same version and Proton
+        # release. Rank complete pairs by the older DLL's modification time.
+        builds = []
+        for build in (REPO / "dist").glob("dxvk*"):
+            files = (build / "d3d11.dll", build / "dxgi.dll")
+            if all(dll.is_file() for dll in files):
+                builds.append((min(dll.stat().st_mtime_ns for dll in files), build))
+        for _, build in sorted(builds, reverse=True):
             version = dll_version(build / "d3d11.dll")
-            if same_commit(commit, version_commit(version)) and made_for(version, release):
+            if (same_commit(commit, version_commit(version)) and made_for(version, release)
+                    and is_patched(build / "d3d11.dll")):
                 dxvk_from = build
                 break
         else:
@@ -534,7 +540,7 @@ def main():
     command.add_argument("--refresh", action="store_true", help="copy PROTON again when it changed after <name>-dfr was made")
     command.add_argument("--dxvk-from", metavar="PATH", default=os.environ.get("DXVK_FROM", ""),
                          help="directory or .zip with d3d11.dll and dxgi.dll "
-                              "(default: the build in dist/ made for PROTON with `build --proton`)")
+                              "(default: the newest matching build in dist/)")
     command.add_argument("--force", action="store_true", help="install DLLs built from a different DXVK commit than PROTON ships")
     command.add_argument("--tools-dir", metavar="DIR",
                          help="where <name>-dfr goes (default: the compatibilitytools.d of PROTON's Steam)")

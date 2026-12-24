@@ -1,0 +1,285 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: vrchat-dfr-linux contributors <vrchat-dfr-linux@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 02:00:00 +0900
+Subject: [dxvk] Trace VRChat camera globals on tagged draws
+
+Recognize optional vertex shader markers for six VRChat globals, including
+packed scalars. Read CPU-visible VS buffers on tagged indexed draws when
+depth diagnostics are enabled. Report cumulative and per-pass observations
+without affecting depth selection, MV history or replay.
+
+---
+diff --git a/src/d3d11/d3d11_shader.cpp b/src/d3d11/d3d11_shader.cpp
+index 528f100..e7bb745 100644
+--- a/src/d3d11/d3d11_shader.cpp
++++ b/src/d3d11/d3d11_shader.cpp
+@@ -287,6 +287,11 @@ namespace dxvk {
+           D3D11ShaderType::eVertex, mvInfo.modelCbSlot);
+         mvInfo.vpCbSlot = D3D11ShaderResourceMapping::computeCbvBinding(
+           D3D11ShaderType::eVertex, mvInfo.vpCbSlot);
++        if (mvInfo.hasCameraGlobals) {
++          for (auto& field : mvInfo.cameraFields)
++            field.slot = uint16_t(D3D11ShaderResourceMapping::computeCbvBinding(
++              D3D11ShaderType::eVertex, field.slot));
++        }
+         if (m_shader->setAvatarMvInfo(mvInfo))
+           dxvkWivrnNoteAvatarShader();
+       }
+diff --git a/src/dxvk/dxvk_context.cpp b/src/dxvk/dxvk_context.cpp
+index 5507fbf..973c64d 100644
+--- a/src/dxvk/dxvk_context.cpp
++++ b/src/dxvk/dxvk_context.cpp
+@@ -1585,7 +1585,8 @@ namespace dxvk {
+     const T*                        draws) {
+     if (this->commitGraphicsState<Indexed, false>()) {
+       if constexpr (Indexed) {
+-        if (unlikely(m_wivrnDepth && m_wivrnDepth->wantsAvatarMvRecord())) {
++        if (unlikely(m_wivrnDepth && (m_wivrnDepth->wantsAvatarMvRecord()
++                                   || m_wivrnDepth->wantsAvatarCameraDiagnostics()))) {
+           const auto& vs = m_state.gp.shaders.vs;
+           if (unlikely(vs != nullptr && vs->hasAvatarMvInfo()))
+             this->wivrnAvatarMvRecordDraws(count, draws);
+@@ -5419,6 +5420,34 @@ namespace dxvk {
+     if (!info.isMyAvatar)
+       return;
+ 
++    // Observe tagged draws even for small mirror targets excluded by the
++    // depth selector. No readback or change to the replay eligibility rules.
++    if (info.hasCameraGlobals && m_wivrnDepth->wantsAvatarCameraDiagnostics()) {
++      std::array<float, 13> values = {};
++      size_t copied = 0;
++      for (size_t i = 0; i < info.cameraFields.size(); i++) {
++        const auto field = info.cameraFields[i];
++        if (field.slot >= m_uniformBuffers.size())
++          break;
++        const auto& slice = m_uniformBuffers[field.slot];
++        const VkDeviceSize offset = field.offsetFloats * sizeof(float);
++        const size_t width = info.CameraWidths[i];
++        if (!slice.defined() || offset + width * sizeof(float) > slice.length()
++         || copied + width > values.size())
++          break;
++        auto storage = slice.buffer()->storage();
++        if (!storage || !storage->mapPtr())
++          break;
++        std::memcpy(values.data() + copied,
++          static_cast<const uint8_t*>(storage->mapPtr()) + slice.offset() + offset,
++          width * sizeof(float));
++        copied += width;
++      }
++      m_wivrnDepth->noteAvatarCamera(copied == values.size() ? &values : nullptr, count);
++    }
++    if (!m_wivrnDepth->wantsAvatarMvRecord())
++      return;
++
+     // Require ForwardBase-like opaque/cutout draw: no GS/tess, depthWrite on, TRIANGLE_LIST
+     if (m_state.gp.shaders.gs != nullptr
+      || m_state.gp.shaders.tcs != nullptr
+diff --git a/src/dxvk/dxvk_wivrn_avatar_mv_dxbc.h b/src/dxvk/dxvk_wivrn_avatar_mv_dxbc.h
+index 91848ec..6d833d7 100644
+--- a/src/dxvk/dxvk_wivrn_avatar_mv_dxbc.h
++++ b/src/dxvk/dxvk_wivrn_avatar_mv_dxbc.h
+@@ -76,6 +76,7 @@ namespace dxvk::wivrn_avatar_mv {
+       uint32_t cbSlot     = 0u;
+       uint32_t vec4Off    = 0u;
+       bool     hasRelAddr = false;
++      uint32_t component = 0u;
+     };
+ 
+     struct RegCompState {
+@@ -124,8 +125,11 @@ namespace dxvk::wivrn_avatar_mv {
+     };
+ 
+     auto resolveCb = [&] (const Operand& op, uint32_t comp) -> CbRef {
+-      if (op.getRegisterType() == RegisterType::eCbv)
+-        return extractDirectCb(op);
++      if (op.getRegisterType() == RegisterType::eCbv) {
++        auto ref = extractDirectCb(op);
++        ref.component = uint32_t(op.getSwizzle().get(comp));
++        return ref;
++      }
+ 
+       if (op.getRegisterType() == RegisterType::eTemp
+        && op.getIndexDimensions() >= 1u
+@@ -179,11 +183,30 @@ namespace dxvk::wivrn_avatar_mv {
+     std::vector<Dp4Hit> dp4Hits;
+     dp4Hits.reserve(16u);
+ 
++    constexpr auto cameraMagic = DxvkAvatarMvInfo::CameraMagic;
++    constexpr auto widths = DxvkAvatarMvInfo::CameraWidths;
++    uint32_t cameraMask = 0;
++    bool invalidCamera = false;
++
+     auto recordMagicPair = [&] (uint32_t immVal, const CbRef& ref) {
+       if (!ref.valid)
+         return;
+ 
+-      if (immVal == kAvatarMagicModel) {
++      const uint32_t field = immVal - cameraMagic;
++      if (field < widths.size()) {
++        if (ref.hasRelAddr || ref.cbSlot >= 14 || ref.vec4Off >= 4096
++         || ref.component + widths[field] > 4) {
++          invalidCamera = true;
++          return;
++        }
++        const uint32_t offset = ref.vec4Off * 4 + ref.component;
++        auto& binding = out.cameraFields[field];
++        if ((cameraMask & (1u << field))
++         && (binding.slot != ref.cbSlot || binding.offsetFloats != offset))
++          invalidCamera = true;
++        binding = {uint16_t(ref.cbSlot), uint16_t(offset)};
++        cameraMask |= 1u << field;
++      } else if (immVal == kAvatarMagicModel) {
+         foundModel = true;
+         modelRef = ref;
+       } else if (immVal == kAvatarMagicVp) {
+@@ -200,7 +223,8 @@ namespace dxvk::wivrn_avatar_mv {
+     auto isAnyMagic = [] (uint32_t v) -> bool {
+       return v == kAvatarMagicModel
+           || v == kAvatarMagicVp
+-          || v == kAvatarMagicVpOutline;
++          || v == kAvatarMagicVpOutline
++          || v - DxvkAvatarMvInfo::CameraMagic < DxvkAvatarMvInfo::CameraWidths.size();
+     };
+ 
+     while (parser) {
+@@ -355,6 +379,7 @@ namespace dxvk::wivrn_avatar_mv {
+         vpDp4 = true;
+     }
+ 
++    out.hasCameraGlobals = !invalidCamera && cameraMask == (1u << widths.size()) - 1u;
+     out.isMyAvatar        = true;
+     out.passKind          = passKind;
+     out.posLocation       = uint8_t(posReg);
+diff --git a/src/dxvk/dxvk_wivrn_avatar_mv_info.h b/src/dxvk/dxvk_wivrn_avatar_mv_info.h
+index 293f0d3..50fa7b5 100644
+--- a/src/dxvk/dxvk_wivrn_avatar_mv_info.h
++++ b/src/dxvk/dxvk_wivrn_avatar_mv_info.h
+@@ -1,5 +1,6 @@
+ #pragma once
+ 
++#include <array>
+ #include <cstdint>
+ 
+ namespace dxvk {
+@@ -16,6 +17,17 @@ namespace dxvk {
+    * instruction stream for the dual-magic immediates and ISGN POSITION0.
+    */
+   struct DxvkAvatarMvInfo {
++    // Optional diagnostic extension. Each magic tags the first component
++    // of a VRChat global. Preserve packed scalar offsets, even through mov.
++    static constexpr uint32_t CameraMagic = 0x3f434101u;
++    static constexpr std::array<uint32_t, 6> CameraWidths = {1, 1, 1, 3, 4, 3};
++    struct CameraField {
++      uint16_t slot = 0;
++      uint16_t offsetFloats = 0;
++    };
++    std::array<CameraField, CameraWidths.size()> cameraFields = {};
++    bool hasCameraGlobals = false;
++
+     bool     isMyAvatar        = false;
+     uint8_t  passKind          = 0u;    // 0 = main pass, 1 = outline pass
+     uint8_t  posLocation       = 0u;    // ISGN POSITION (index 0) input register index
+diff --git a/src/dxvk/dxvk_wivrn_depth.cpp b/src/dxvk/dxvk_wivrn_depth.cpp
+index 0fb7dd4..2ac312d 100644
+--- a/src/dxvk/dxvk_wivrn_depth.cpp
++++ b/src/dxvk/dxvk_wivrn_depth.cpp
+@@ -303,6 +303,37 @@ namespace dxvk {
+   }
+ 
+ 
++  void DxvkWivrnDepth::noteAvatarCamera(
++    const std::array<float, 13>* values, uint32_t count) {
++    auto record = [values, count] (CameraDiag& diag) {
++      auto mode = [] (float f, float upper) {
++        return f >= 0 && f <= upper && f == std::floor(f);
++      };
++      if (values) {
++        const auto& v = *values;
++        const float q2 = v[6]*v[6] + v[7]*v[7] + v[8]*v[8] + v[9]*v[9];
++        if (mode(v[0], 2) && mode(v[1], 3) && mode(v[2], 1)
++         && std::abs(q2 - 1.f) < .05f
++         && std::all_of(v.begin(), v.end(), [] (float x) { return std::isfinite(x); })) {
++          // Flags may overlap. Zero modes are not proof of a main-eye draw.
++          if (v[0]) diag.mirror += count;
++          if (v[1]) diag.photo += count;
++          if (v[2]) diag.face += count;
++          if (!v[0] && !v[1] && !v[2]) diag.normal += count;
++          // The eye draw after a small mirror often has no separate pass
++          // record for that mirror. Keep the last mirror origin available.
++          std::copy_n(v.begin(), v[0] ? v.size() : 10u, diag.last.begin());
++          return;
++        }
++      }
++      diag.invalid += count;
++    };
++    record(m_cameraTotals);
++    if (m_activePass.active && m_activePass.passLogIdx < m_framePasses.size())
++      record(m_framePasses[m_activePass.passLogIdx].camera);
++  }
++
++
+   void DxvkWivrnDepth::notePass(
+           VkExtent2D            extent,
+           uint32_t              layers,
+@@ -2093,6 +2124,16 @@ namespace dxvk {
+         m_dbgMvBbox1[3].load(std::memory_order_relaxed), "]\n");
+     }
+ 
++    auto cameraText = [] (const CameraDiag& c) {
++      const auto& v = c.last;
++      return str::format("vrc_normal=", c.normal, " vrc_mirror=", c.mirror,
++        " vrc_photo=", c.photo, " vrc_face=", c.face, " vrc_invalid=", c.invalid,
++        " modes=(", v[0], ",", v[1], ",", v[2], ")",
++        " screen_pos=(", v[3], ",", v[4], ",", v[5], ")",
++        " screen_rot=(", v[6], ",", v[7], ",", v[8], ",", v[9], ")",
++        " last_mirror_pos=(", v[10], ",", v[11], ",", v[12], ")");
++    };
++    text += cameraText(m_cameraTotals) + "\n";
+     text += str::format("last_frame_passes=", m_lastFramePasses.size(), "\n");
+ 
+     for (size_t i = 0; i < m_lastFramePasses.size(); i++) {
+@@ -2124,7 +2165,11 @@ namespace dxvk {
+         " tested_writes=", p.testedWrites,
+         " pose_flags=", p.poseFlags,
+         " eye0_pos=(", p.eyePos[0], ",", p.eyePos[1], ",", p.eyePos[2], ")",
+-        " vpmax=[", p.vpMaxLo, ",", p.vpMaxHi, "]\n");
++        " vpmax=[", p.vpMaxLo, ",", p.vpMaxHi, "]");
++      const auto& c = p.camera;
++      if (c.normal || c.mirror || c.photo || c.face || c.invalid)
++        text += " " + cameraText(c);
++      text += "\n";
+     }
+ 
+     const std::string statusPath = m_config.shmPath + ".status";
+diff --git a/src/dxvk/dxvk_wivrn_depth.h b/src/dxvk/dxvk_wivrn_depth.h
+index 15ada8a..49f8643 100644
+--- a/src/dxvk/dxvk_wivrn_depth.h
++++ b/src/dxvk/dxvk_wivrn_depth.h
+@@ -234,6 +234,12 @@ namespace dxvk {
+           && m_activePass.avatarMvEligible;
+     }
+ 
++    bool wantsAvatarCameraDiagnostics() const {
++      return m_config.log && m_config.avatarMv && !m_failed;
++    }
++
++    void noteAvatarCamera(const std::array<float, 13>* values, uint32_t count);
++
+     const DxvkImage* activeDepthImage() const {
+       return m_activePass.active ? m_activePass.image.ptr() : nullptr;
+     }
+@@ -331,7 +337,14 @@ namespace dxvk {
+       uint8_t                    vpSide = 0u; // bit 0: left half, bit 1: right half
+     };
+ 
++    struct CameraDiag {
++      uint64_t normal = 0, mirror = 0, photo = 0, face = 0, invalid = 0;
++      std::array<float, 13> last = {};
++    };
++    CameraDiag m_cameraTotals;
++
+     struct PassDiag {
++      CameraDiag camera;
+       uint32_t         width = 0u;
+       uint32_t         height = 0u;
+       uint32_t         layers = 0u;

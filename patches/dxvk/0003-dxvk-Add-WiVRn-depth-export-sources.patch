@@ -4,20 +4,20 @@ From: vrchat-dfr-linux contributors
 Date: Sat, 19 Dec 2026 17:33:21 +0900
 Subject: [dxvk] Add WiVRn depth export sources
 
-Downsample the stereo scene depth into WiVRn's log-encoded linear depth on the GPU, read it back through a host-visible buffer and publish it to WiVRn's WVD1 shared memory ring with a WVDP UDP ping, for WiVRn Application SpaceWarp. Off unless DXVK_WIVRN_DEPTH=1.
-
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Downsample the stereo scene depth into WiVRn's log-encoded linear depth on the GPU, read it back through a host-visible buffer and publish it to WiVRn's WVD1 v2 shared memory ring (192-byte SlotHeader with stereo World-to-View camera matrices and auto-detected clip planes / infinite far) with a WVDP UDP ping, for WiVRn Application SpaceWarp. Off unless DXVK_WIVRN_DEPTH=1.
 ---
- src/dxvk/dxvk_wivrn_depth.cpp             | 1321 +++++++++++++++++++++
- src/dxvk/dxvk_wivrn_depth.h               |  440 +++++++
- src/dxvk/dxvk_wivrn_depth_shm.h           |  116 ++
+ src/dxvk/dxvk_wivrn_depth.cpp             | 1791 +++++++++++++++++++++
+ src/dxvk/dxvk_wivrn_depth.h               |  517 ++++++
+ src/dxvk/dxvk_wivrn_depth_pose.h          |  847 ++++++++++
+ src/dxvk/dxvk_wivrn_depth_shm.h           |  146 ++
  src/dxvk/meson.build                      |    3 +
  src/dxvk/shaders/dxvk_wivrn_depth.comp    |    5 +
- src/dxvk/shaders/dxvk_wivrn_depth.glsl    |  140 +++
+ src/dxvk/shaders/dxvk_wivrn_depth.glsl    |  150 ++
  src/dxvk/shaders/dxvk_wivrn_depth_ms.comp |    6 +
- 7 files changed, 2031 insertions(+)
+ 8 files changed, 3465 insertions(+)
  create mode 100644 src/dxvk/dxvk_wivrn_depth.cpp
  create mode 100644 src/dxvk/dxvk_wivrn_depth.h
+ create mode 100644 src/dxvk/dxvk_wivrn_depth_pose.h
  create mode 100644 src/dxvk/dxvk_wivrn_depth_shm.h
  create mode 100644 src/dxvk/shaders/dxvk_wivrn_depth.comp
  create mode 100644 src/dxvk/shaders/dxvk_wivrn_depth.glsl
@@ -25,10 +25,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
 diff --git a/src/dxvk/dxvk_wivrn_depth.cpp b/src/dxvk/dxvk_wivrn_depth.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..7a419a3894c33f63f2b5a5cbe22c65f923b64b4b
+index 0000000000000000000000000000000000000000..3e8a2d7482d7fd41f006d61bb035d1a10530da1a
 --- /dev/null
 +++ b/src/dxvk/dxvk_wivrn_depth.cpp
-@@ -0,0 +1,1321 @@
+@@ -0,0 +1,1791 @@
 +#include "dxvk_wivrn_depth.h"
 +
 +#include "dxvk_buffer.h"
@@ -67,8 +67,9 @@ index 0000000000000000000000000000000000000000..7a419a3894c33f63f2b5a5cbe22c65f9
 +
 +
 +    template<typename T>
-+    T envNumber(const char* name, T fallback, T lo, T hi) {
++    T envNumberOpt(const char* name, T fallback, T lo, T hi, bool& wasSet) {
 +      std::string value = env::getEnvVar(name);
++      wasSet = false;
 +
 +      if (value.empty())
 +        return fallback;
@@ -81,7 +82,40 @@ index 0000000000000000000000000000000000000000..7a419a3894c33f63f2b5a5cbe22c65f9
 +        return fallback;
 +      }
 +
++      wasSet = true;
 +      return T(parsed);
++    }
++
++
++    template<typename T>
++    T envNumber(const char* name, T fallback, T lo, T hi) {
++      bool ignored = false;
++      return envNumberOpt<T>(name, fallback, lo, hi, ignored);
++    }
++
++
++    bool isBetterPassPose(
++      const wivrn_depth::StereoPoseResult& cand,
++      const wivrn_depth::StereoPoseResult& cur) {
++      if (!cand.valid)
++        return false;
++      if (!cur.valid)
++        return true;
++
++      bool candVp = (cand.poseFlags & wivrn_depth::PoseFlagVerifiedByVP) != 0u;
++      bool curVp  = (cur.poseFlags & wivrn_depth::PoseFlagVerifiedByVP) != 0u;
++      if (candVp != curVp)
++        return candVp;
++
++      bool candOblique = (cand.poseFlags & wivrn_depth::PoseFlagObliqueProj) != 0u;
++      bool curOblique  = (cur.poseFlags & wivrn_depth::PoseFlagObliqueProj) != 0u;
++      if (candOblique != curOblique)
++        return !candOblique;
++
++      if (cand.hasDetectedClip != cur.hasDetectedClip)
++        return cand.hasDetectedClip;
++
++      return false;
 +    }
 +
 +
@@ -107,28 +141,33 @@ index 0000000000000000000000000000000000000000..7a419a3894c33f63f2b5a5cbe22c65f9
 +      if (!path.empty())
 +        c.shmPath = path;
 +
-+      c.udpPort     = envNumber<uint16_t>("DXVK_WIVRN_DEPTH_UDP_PORT", c.udpPort, 0u, 65535u);
-+      c.colorFormat = VkFormat(envNumber<uint32_t>("DXVK_WIVRN_DEPTH_FMT", uint32_t(c.colorFormat), 0u, 1000000u));
-+      c.minWidth    = envNumber<uint32_t>("DXVK_WIVRN_DEPTH_MIN_WIDTH", c.minWidth, 64u, 65536u);
-+      c.flipY       = envFlag("DXVK_WIVRN_DEPTH_FLIP_Y", c.flipY);
-+      c.swapEyes    = envFlag("DXVK_WIVRN_DEPTH_SWAP_EYES", c.swapEyes);
-+      c.reversedZ   = envNumber<int32_t>("DXVK_WIVRN_DEPTH_REVERSED", c.reversedZ, -1, 1);
-+      c.nearZ       = envNumber<float>("DXVK_WIVRN_DEPTH_NEAR", c.nearZ, 0.001f, 10.0f);
-+      c.farZ        = envNumber<float>("DXVK_WIVRN_DEPTH_FAR", c.farZ, 1.0f, 1.0e6f);
-+      c.nearestOnly = env::getEnvVar("DXVK_WIVRN_DEPTH_FILTER") == "nearest";
-+      c.log         = envFlag("DXVK_WIVRN_DEPTH_LOG", false);
-+      c.probe       = envFlag("DXVK_WIVRN_DEPTH_PROBE", c.log);
-+      c.forcePass   = envNumber<int32_t>("DXVK_WIVRN_DEPTH_FORCE_PASS", c.forcePass, -1, 63);
-+      c.drawClear   = envFlag("DXVK_WIVRN_DEPTH_DRAW_CLEAR", c.drawClear);
++      c.udpPort      = envNumber<uint16_t>("DXVK_WIVRN_DEPTH_UDP_PORT", c.udpPort, 0u, 65535u);
++      c.colorFormat  = VkFormat(envNumber<uint32_t>("DXVK_WIVRN_DEPTH_FMT", uint32_t(c.colorFormat), 0u, 1000000u));
++      c.minWidth     = envNumber<uint32_t>("DXVK_WIVRN_DEPTH_MIN_WIDTH", c.minWidth, 64u, 65536u);
++      c.flipY        = envFlag("DXVK_WIVRN_DEPTH_FLIP_Y", c.flipY);
++      c.swapEyes     = envFlag("DXVK_WIVRN_DEPTH_SWAP_EYES", c.swapEyes);
++      c.reversedZ    = envNumber<int32_t>("DXVK_WIVRN_DEPTH_REVERSED", c.reversedZ, -1, 1);
++      c.nearZ        = envNumberOpt<float>("DXVK_WIVRN_DEPTH_NEAR", c.nearZ, 0.001f, 10.0f, c.nearOverride);
++      c.farZ         = envNumberOpt<float>("DXVK_WIVRN_DEPTH_FAR", c.farZ, 1.0f, 1.0e6f, c.farOverride);
++      c.pose         = envFlag("DXVK_WIVRN_DEPTH_POSE", c.pose);
++      c.nearestOnly  = env::getEnvVar("DXVK_WIVRN_DEPTH_FILTER") == "nearest";
++      c.log          = envFlag("DXVK_WIVRN_DEPTH_LOG", false);
++      c.probe        = envFlag("DXVK_WIVRN_DEPTH_PROBE", c.log);
++      c.forcePass    = envNumber<int32_t>("DXVK_WIVRN_DEPTH_FORCE_PASS", c.forcePass, -1, 63);
++      c.drawClear    = envFlag("DXVK_WIVRN_DEPTH_DRAW_CLEAR", c.drawClear);
 +
-+      if (c.farZ <= c.nearZ * 2.0f) {
++      if (c.nearOverride && c.farOverride && c.farZ <= c.nearZ * 2.0f) {
 +        Logger::warn("WivrnDepth: DXVK_WIVRN_DEPTH_FAR must be well above DXVK_WIVRN_DEPTH_NEAR, using defaults");
 +        c.nearZ = 0.001f;
 +        c.farZ = 1000.0f;
++        c.nearOverride = false;
++        c.farOverride = false;
 +      }
 +
 +      Logger::info(str::format("WivrnDepth: enabled, shm=", c.shmPath, " udp=", c.udpPort,
-+        " fmt=", uint32_t(c.colorFormat), " near=", c.nearZ, " far=", c.farZ,
++        " fmt=", uint32_t(c.colorFormat), " near=", c.nearZ, c.nearOverride ? "(env)" : "(auto)",
++        " far=", c.farZ, c.farOverride ? "(env)" : "(auto)",
++        " pose=", c.pose ? 1 : 0,
 +        " reversed=", c.reversedZ, " flip_y=", c.flipY ? 1 : 0, " swap_eyes=", c.swapEyes ? 1 : 0,
 +        " probe=", c.probe ? 1 : 0, " force_pass=", c.forcePass,
 +        " draw_clear=", c.drawClear ? 1 : 0));
@@ -246,10 +285,18 @@ index 0000000000000000000000000000000000000000..7a419a3894c33f63f2b5a5cbe22c65f9
 +  }
 +
 +
++  void DxvkWivrnDepth::releaseVsCbRefs(ActivePass& pass) {
++    for (uint32_t i = 0u; i < pass.vsCbCount; i++)
++      pass.vsCbs[i].storage = nullptr;
++    pass.vsCbCount = 0u;
++  }
++
++
 +  void DxvkWivrnDepth::resetFrameState(bool snapshotPasses) {
 +    if (snapshotPasses && !m_framePasses.empty())
 +      m_lastFramePasses = m_framePasses;
 +
++    releaseVsCbRefs(m_activePass);
 +    m_framePasses.clear();
 +    m_framePassCount = 0u;
 +    m_activePass = ActivePass();
@@ -329,6 +376,8 @@ index 0000000000000000000000000000000000000000..7a419a3894c33f63f2b5a5cbe22c65f9
 +    bool colorMatches = m_config.colorFormat == VK_FORMAT_UNDEFINED
 +      || colorFormat == m_config.colorFormat;
 +
++    releaseVsCbRefs(m_activePass);
++    m_activePass = ActivePass();
 +    m_activePass.active = true;
 +    m_activePass.image = depthImage;
 +    m_activePass.colorMatches = colorMatches;
@@ -400,12 +449,267 @@ index 0000000000000000000000000000000000000000..7a419a3894c33f63f2b5a5cbe22c65f9
 +  }
 +
 +
++  void DxvkWivrnDepth::observeVsCbs(
++    const VsCbSliceRef*         slices,
++          uint32_t              count,
++    const VkViewport&           viewport) {
++    if (!wantsVsCbObservation() || !slices || !count)
++      return;
++
++    const uint32_t drawId = ++m_activePass.poseObserveDraws;
++    uint8_t vpSide = 0u;
++
++    if (m_activePass.layers == 1u) {
++      const float fbW = float(m_activePass.extent.width);
++      if (viewport.width <= fbW * 0.6f)
++        vpSide = viewport.x < fbW * 0.25f ? 1u : 2u;
++    }
++
++    for (uint32_t i = 0u; i < count; i++) {
++      const auto& ref = slices[i];
++      if (!ref.buffer || !ref.storage || !ref.storage->mapPtr() || ref.length < 64u)
++        continue;
++
++      VsCbTrack* track = nullptr;
++      for (uint32_t j = 0u; j < m_activePass.vsCbCount; j++) {
++        auto& e = m_activePass.vsCbs[j];
++        if (e.buffer == ref.buffer && e.storage.ptr() == ref.storage.ptr()
++         && e.offset == ref.offset && e.length == ref.length) {
++          track = &e;
++          break;
++        }
++      }
++
++      if (!track) {
++        if (m_activePass.vsCbCount < MaxTrackedVsCbs) {
++          track = &m_activePass.vsCbs[m_activePass.vsCbCount++];
++        } else {
++          // Evict oldest unscanned single-use entry so long-lived camera CBs
++          // appearing after per-draw CBs can still be tracked.
++          for (uint32_t j = 0u; j < m_activePass.vsCbCount; j++) {
++            auto& e = m_activePass.vsCbs[j];
++            if (!e.scanned && e.useCount == 1u && (!track || e.firstDraw < track->firstDraw))
++              track = &e;
++          }
++          if (!track)
++            continue;
++        }
++
++        track->buffer    = ref.buffer;
++        track->storage   = ref.storage;
++        track->offset    = ref.offset;
++        track->length    = ref.length;
++        track->slot      = ref.slot;
++        track->useCount  = 0u;
++        track->firstDraw = drawId;
++        track->scanned   = false;
++        track->vpSide    = 0u;
++      }
++
++      track->useCount++;
++      track->vpSide |= vpSide;
++
++      if (track->scanned || track->length < 128u)
++        continue;
++
++      // Hot path: once the CB has been reused twice, verify only the cached
++      // matrix offsets (typically 384 B) instead of scanning the full CB.
++      if (track->useCount == 2u) {
++        const uint32_t cbSize = uint32_t(track->length);
++        const auto* cached = m_poseCache.find(cbSize, track->slot);
++
++        if (cached && cached->hasVP) {
++          const size_t copyLimit = std::min<size_t>(track->length, MaxScanCbBytes);
++          const size_t vEnd  = size_t(cached->vOffset) + 128u;
++          const size_t pEnd  = size_t(cached->pOffset) + 128u;
++          const size_t vpEnd = size_t(cached->vpOffset) + 128u;
++          const size_t maxEnd = std::max(vEnd, std::max(pEnd, vpEnd));
++
++          if (maxEnd <= copyLimit) {
++            if (m_cbScratch.size() < MaxScanCbBytes)
++              m_cbScratch.resize(MaxScanCbBytes);
++
++            const auto* src = static_cast<const uint8_t*>(track->storage->mapPtr()) + track->offset;
++            std::memcpy(m_cbScratch.data() + cached->vOffset, src + cached->vOffset, 128u);
++            if (cached->pOffset != cached->vOffset)
++              std::memcpy(m_cbScratch.data() + cached->pOffset, src + cached->pOffset, 128u);
++            if (cached->vpOffset != cached->vOffset && cached->vpOffset != cached->pOffset)
++              std::memcpy(m_cbScratch.data() + cached->vpOffset, src + cached->vpOffset, 128u);
++
++            wivrn_depth::StereoPoseResult res;
++            if (wivrn_depth::tryCachedStereoPose(m_cbScratch.data(), maxEnd, *cached, m_config.swapEyes, res)
++             && (res.poseFlags & wivrn_depth::PoseFlagVerifiedByVP)) {
++              m_poseCache.touch(cbSize, track->slot);
++              m_activePass.pose = res;
++              m_activePass.poseLocked = true;
++              m_statPoseCacheHit++;
++              releaseVsCbRefs(m_activePass);
++              return;
++            }
++          }
++
++          m_poseCache.invalidate(cbSize, track->slot);
++        }
++      }
++
++      // Cold scan once a CB slice stays bound across 8 depth-tested draws.
++      if (track->useCount == 8u) {
++        track->scanned = true;
++        const size_t copyLen = std::min<size_t>(track->length, MaxScanCbBytes);
++
++        if (m_cbScratch.size() < MaxScanCbBytes)
++          m_cbScratch.resize(MaxScanCbBytes);
++
++        const auto* src = static_cast<const uint8_t*>(track->storage->mapPtr()) + track->offset;
++        std::memcpy(m_cbScratch.data(), src, copyLen);
++
++        wivrn_depth::StereoPoseResult res;
++        if (wivrn_depth::extractStereoPoseFromCb(m_cbScratch.data(), copyLen, m_config.swapEyes, res)) {
++          if (res.poseFlags & wivrn_depth::PoseFlagVerifiedByVP) {
++            const uint32_t cbSize = uint32_t(track->length);
++            if (!(res.poseFlags & wivrn_depth::PoseFlagObliqueProj) || !m_poseCache.find(cbSize, track->slot))
++              m_poseCache.update(cbSize, track->slot, res);
++
++            m_activePass.pose = res;
++            m_activePass.poseLocked = true;
++            m_statPoseColdHit++;
++            releaseVsCbRefs(m_activePass);
++            return;
++          }
++
++          if (isBetterPassPose(res, m_activePass.pose))
++            m_activePass.pose = res;
++        }
++      }
++    }
++  }
++
++
++  void DxvkWivrnDepth::resolveActivePassPose(ActivePass& pass) {
++    if (!m_config.pose || pass.poseLocked || pass.vsCbCount == 0u) {
++      releaseVsCbRefs(pass);
++      return;
++    }
++
++    // Collect top candidate CBs. For long passes skip single-use CBs (per-draw).
++    const uint32_t minUse = pass.poseObserveDraws > 16u ? 2u : 1u;
++    std::array<uint32_t, MaxTrackedVsCbs> order = { };
++    uint32_t orderCount = 0u;
++
++    for (uint32_t i = 0u; i < pass.vsCbCount; i++) {
++      const auto& e = pass.vsCbs[i];
++      if (e.useCount >= minUse && e.length >= 128u && e.storage && e.storage->mapPtr())
++        order[orderCount++] = i;
++    }
++
++    std::sort(order.begin(), order.begin() + orderCount, [&pass] (uint32_t a, uint32_t b) {
++      if (pass.vsCbs[a].useCount != pass.vsCbs[b].useCount)
++        return pass.vsCbs[a].useCount > pass.vsCbs[b].useCount;
++      return pass.vsCbs[a].firstDraw < pass.vsCbs[b].firstDraw;
++    });
++
++    const uint32_t take = std::min(orderCount, 4u);
++    std::vector<std::vector<uint8_t>> copies(take);
++    std::vector<wivrn_depth::CbBlobView> blobs;
++    blobs.reserve(take);
++
++    for (uint32_t k = 0u; k < take; k++) {
++      const auto& e = pass.vsCbs[order[k]];
++      const size_t copyLen = std::min<size_t>(e.length, MaxScanCbBytes);
++      copies[k].resize(copyLen);
++      std::memcpy(copies[k].data(),
++        static_cast<const uint8_t*>(e.storage->mapPtr()) + e.offset, copyLen);
++      blobs.push_back({ copies[k].data(), copyLen, uint32_t(e.length), e.slot });
++
++      if (!e.scanned) {
++        wivrn_depth::StereoPoseResult res;
++        if (wivrn_depth::extractStereoPoseFromCb(copies[k].data(), copyLen, m_config.swapEyes, res)) {
++          if (res.poseFlags & wivrn_depth::PoseFlagVerifiedByVP) {
++            if (!(res.poseFlags & wivrn_depth::PoseFlagObliqueProj) || !m_poseCache.find(uint32_t(e.length), e.slot))
++              m_poseCache.update(uint32_t(e.length), e.slot, res);
++
++            pass.pose = res;
++            pass.poseLocked = true;
++            m_statPoseColdHit++;
++            releaseVsCbRefs(pass);
++            return;
++          }
++
++          if (isBetterPassPose(res, pass.pose))
++            pass.pose = res;
++        }
++      }
++    }
++
++    // Cross-CB Tier 1 fallback when P, V and VP live in different CBs.
++    if (!pass.poseLocked && blobs.size() >= 2u) {
++      wivrn_depth::StereoPoseResult res;
++      if (wivrn_depth::extractStereoPoseCrossCb(blobs, m_config.swapEyes, res)) {
++        pass.pose = res;
++        pass.poseLocked = true;
++        m_statPoseColdHit++;
++        releaseVsCbRefs(pass);
++        return;
++      }
++    }
++
++    // Viewport-split fallback for side-by-side passes using single-eye CBs per half.
++    if (!pass.pose.valid && pass.layers == 1u) {
++      uint32_t leftIdx = ~0u;
++      uint32_t rightIdx = ~0u;
++
++      for (uint32_t i = 0u; i < pass.vsCbCount; i++) {
++        const auto& e = pass.vsCbs[i];
++        if (e.length < 192u || !e.storage || !e.storage->mapPtr())
++          continue;
++        if ((e.vpSide & 1u) && !(e.vpSide & 2u)) {
++          if (leftIdx == ~0u || e.useCount > pass.vsCbs[leftIdx].useCount)
++            leftIdx = i;
++        } else if ((e.vpSide & 2u) && !(e.vpSide & 1u)) {
++          if (rightIdx == ~0u || e.useCount > pass.vsCbs[rightIdx].useCount)
++            rightIdx = i;
++        }
++      }
++
++      if (leftIdx != ~0u && rightIdx != ~0u && leftIdx != rightIdx) {
++        const auto& l = pass.vsCbs[leftIdx];
++        const auto& r = pass.vsCbs[rightIdx];
++        const size_t lLen = std::min<size_t>(l.length, MaxScanCbBytes);
++        const size_t rLen = std::min<size_t>(r.length, MaxScanCbBytes);
++        std::vector<uint8_t> lBuf(lLen), rBuf(rLen);
++        std::memcpy(lBuf.data(), static_cast<const uint8_t*>(l.storage->mapPtr()) + l.offset, lLen);
++        std::memcpy(rBuf.data(), static_cast<const uint8_t*>(r.storage->mapPtr()) + r.offset, rLen);
++
++        wivrn_depth::SingleEyeResult lEye, rEye;
++        wivrn_depth::StereoPoseResult res;
++        if (wivrn_depth::extractSingleEyeViewFromCb(lBuf.data(), lLen, lEye)
++         && wivrn_depth::extractSingleEyeViewFromCb(rBuf.data(), rLen, rEye)
++         && wivrn_depth::pairSingleEyeViews(lEye, rEye, m_config.swapEyes, res)) {
++          pass.pose = res;
++          pass.poseLocked = true;
++          m_statPoseSplitHit++;
++          releaseVsCbRefs(pass);
++          return;
++        }
++      }
++    }
++
++    if (!pass.pose.valid)
++      m_statPoseMiss++;
++
++    releaseVsCbRefs(pass);
++  }
++
++
 +  void DxvkWivrnDepth::finishActivePass() {
 +    if (!m_activePass.active)
 +      return;
 +
 +    ActivePass pass = std::move(m_activePass);
 +    m_activePass = ActivePass();
++
++    // Fallback scan for short passes (also runs from wivrnDepthBeforeClear()).
++    resolveActivePassPose(pass);
 +
 +    if (pass.passLogIdx < m_framePasses.size()) {
 +      const auto* img = reinterpret_cast<const DxvkImage*>(m_framePasses[pass.passLogIdx].imagePtr);
@@ -414,6 +718,17 @@ index 0000000000000000000000000000000000000000..7a419a3894c33f63f2b5a5cbe22c65f9
 +
 +    if (m_failed || pass.image == nullptr)
 +      return;
++
++    if (pass.pose.valid) {
++      if (auto* track = findOrAddTrack(pass.image.ptr())) {
++        if (isBetterPassPose(pass.pose, track->pose)
++         || !track->pose.valid
++         || ((pass.pose.poseFlags & wivrn_depth::PoseFlagVerifiedByVP)
++             && !(pass.pose.poseFlags & wivrn_depth::PoseFlagObliqueProj))) {
++          track->pose = pass.pose;
++        }
++      }
++    }
 +
 +    const uint32_t dw = depthWritesFor(pass.image.ptr());
 +    const uint64_t area = uint64_t(pass.extent.width) * pass.extent.height * pass.layers;
@@ -435,15 +750,40 @@ index 0000000000000000000000000000000000000000..7a419a3894c33f63f2b5a5cbe22c65f9
 +      || area > m_candidateArea
 +      || (area == m_candidateArea
 +          && (m_candidate.image == pass.image || dw >= m_candidateDepthWrites / 4u));
++
++      // Mirror guard: never let an oblique projection overwrite a non-oblique main pass
++      // of the same resolution on a different depth image.
++      if (promote && m_candidate.dirty && area == m_candidateArea && m_candidate.image != pass.image) {
++        const bool candGood = m_candidate.pose.valid
++          && !(m_candidate.pose.poseFlags & wivrn_depth::PoseFlagObliqueProj);
++        const bool passOblique = pass.pose.valid
++          && (pass.pose.poseFlags & wivrn_depth::PoseFlagObliqueProj);
++        if (candGood && passOblique)
++          promote = false;
++      }
 +    }
 +
 +    if (!promote)
 +      return;
 +
 +    bool reversedZ = pass.reversedZ;
++    const auto* track = findTrack(pass.image.ptr());
 +
-+    if (const auto* track = findTrack(pass.image.ptr()); track && track->hasClearHint)
++    if (track && track->hasClearHint)
 +      reversedZ = track->reversedZ;
++
++    wivrn_depth::StereoPoseResult effectivePose;
++    const bool sameImage = (m_candidate.image == pass.image);
++
++    if (pass.pose.valid) {
++      effectivePose = pass.pose;
++      if (sameImage && isBetterPassPose(m_candidate.pose, pass.pose))
++        effectivePose = m_candidate.pose;
++    } else if (sameImage && m_candidate.pose.valid) {
++      effectivePose = m_candidate.pose;
++    } else if (track && track->pose.valid) {
++      effectivePose = track->pose;
++    }
 +
 +    m_candidate.image = std::move(pass.image);
 +    m_candidate.extent = pass.extent;
@@ -453,6 +793,7 @@ index 0000000000000000000000000000000000000000..7a419a3894c33f63f2b5a5cbe22c65f9
 +    m_candidate.reversedZ = reversedZ;
 +    m_candidate.dirty = true;
 +    m_candidate.passIdx = pass.passIdx;
++    m_candidate.pose = effectivePose;
 +    m_candidateArea = area;
 +    m_candidateDepthWrites = dw;
 +  }
@@ -518,7 +859,47 @@ index 0000000000000000000000000000000000000000..7a419a3894c33f63f2b5a5cbe22c65f9
 +    }
 +
 +    bool sideBySide = m_candidate.layers == 1u;
-+    bool reversed = m_config.reversedZ < 0 ? m_candidate.reversedZ : m_config.reversedZ > 0;
++    const auto* track = findTrack(m_candidate.image.ptr());
++    const bool hasClearHint = track && track->hasClearHint;
++    const bool hasClip = m_candidate.pose.valid && m_candidate.pose.hasDetectedClip;
++
++    bool reversed = m_config.reversedZ < 0
++      ? (hasClearHint ? m_candidate.reversedZ : (hasClip ? m_candidate.pose.detectedReversedZ : m_candidate.reversedZ))
++      : m_config.reversedZ > 0;
++
++    // Auto-adopt per-eye clip planes detected from P (P * V == VP) unless
++    // explicitly overridden by DXVK_WIVRN_DEPTH_NEAR / DXVK_WIVRN_DEPTH_FAR.
++    const bool infiniteFar = hasClip && m_candidate.pose.infiniteFar
++      && !m_config.farOverride && (reversed == m_candidate.pose.detectedReversedZ);
++
++    std::array<float, 2> nearZ = { m_config.nearZ, m_config.nearZ };
++    std::array<float, 2> farZ = { m_config.farZ, m_config.farZ };
++    std::array<float, 2> invLogRange = { };
++
++    for (uint32_t e = 0u; e < 2u; e++) {
++      float n = (m_config.nearOverride || !hasClip)
++        ? m_config.nearZ : m_candidate.pose.detectedNearZ[e];
++      if (!std::isfinite(n) || n < 1e-4f || n > 10.0f)
++        n = m_config.nearZ;
++
++      float f;
++      if (m_config.farOverride)
++        f = m_config.farZ;
++      else if (infiniteFar)
++        f = std::max(m_config.farZ, n * 1000.0f);
++      else if (hasClip)
++        f = m_candidate.pose.detectedFarZ[e];
++      else
++        f = m_config.farZ;
++
++      if (!std::isfinite(f) || f <= n * 2.0f)
++        f = std::max(m_config.farZ, n * 1000.0f);
++
++      nearZ[e] = n;
++      farZ[e] = f;
++      invLogRange[e] = 1.0f / std::log2(f / n);
++    }
++
 +    VkSampleCountFlagBits samples = m_candidate.image->info().sampleCount;
 +
 +    uint32_t flags = 0u;
@@ -533,6 +914,8 @@ index 0000000000000000000000000000000000000000..7a419a3894c33f63f2b5a5cbe22c65f9
 +      flags |= WivrnDepthNearest;
 +    if (m_config.swapEyes)
 +      flags |= WivrnDepthSwapEyes;
++    if (infiniteFar)
++      flags |= WivrnDepthInfiniteFar;
 +
 +    capture.slot = slotIndex;
 +    capture.image = m_candidate.image;
@@ -546,9 +929,13 @@ index 0000000000000000000000000000000000000000..7a419a3894c33f63f2b5a5cbe22c65f9
 +    capture.push.flags = flags;
 +    capture.push.samples = uint32_t(samples);
 +    capture.push.qmax = (1u << precision) - 1u;
-+    capture.push.nearZ = m_config.nearZ;
-+    capture.push.farZ = m_config.farZ;
-+    capture.push.invLogRange = 1.0f / std::log2(m_config.farZ / m_config.nearZ);
++    capture.push.pad0 = 0u;
++    capture.push.nearZ[0] = nearZ[0];
++    capture.push.nearZ[1] = nearZ[1];
++    capture.push.farZ[0] = farZ[0];
++    capture.push.farZ[1] = farZ[1];
++    capture.push.invLogRange[0] = invLogRange[0];
++    capture.push.invLogRange[1] = invLogRange[1];
 +    capture.groupsX = (dstW / 2u + 7u) / 8u;
 +    capture.groupsY = (dstH + 7u) / 8u;
 +    capture.area = m_candidateArea;
@@ -560,6 +947,8 @@ index 0000000000000000000000000000000000000000..7a419a3894c33f63f2b5a5cbe22c65f9
 +    capture.colorFormat = m_candidate.colorFormat;
 +    capture.depthFormat = m_candidate.depthFormat;
 +    capture.reversedZ = reversed;
++    capture.infiniteFar = infiniteFar;
++    capture.pose = m_candidate.pose;
 +    capture.probeBuffer = nullptr;
 +    capture.probeWidth = 0u;
 +
@@ -583,19 +972,28 @@ index 0000000000000000000000000000000000000000..7a419a3894c33f63f2b5a5cbe22c65f9
 +    job.height = uint16_t(capture.push.dstHeight);
 +    job.precision = uint8_t(std::log2(float(capture.push.qmax + 1u)) + 0.5f);
 +    job.flags = wivrn_depth::SlotFlagValid;
-+    job.nearZ = capture.push.nearZ;
-+    job.farZ = capture.push.farZ;
++    job.nearZ[0] = capture.push.nearZ[0];
++    job.nearZ[1] = capture.push.nearZ[1];
++    job.farZ[0] = capture.push.farZ[0];
++    job.farZ[1] = capture.push.farZ[1];
 +    job.echoedServerFrame = m_shm ? __atomic_load_n(&m_shm->server.serverFrameId, __ATOMIC_ACQUIRE) : 0u;
 +    job.appDisplayTimeNs = m_shm ? __atomic_load_n(&m_shm->server.appDisplayTimeNs, __ATOMIC_ACQUIRE) : 0;
 +    job.qmax = capture.push.qmax;
 +    job.probeWidth = capture.probeBuffer != nullptr ? capture.probeWidth : 0u;
 +    job.probeRowCount = capture.probeBuffer != nullptr ? uint32_t(capture.probeRows.size()) : 0u;
++    job.pose = capture.pose;
 +    job.recorded = std::chrono::steady_clock::now();
 +
 +    if (capture.push.flags & WivrnDepthReversedZ)
 +      job.flags |= wivrn_depth::SlotFlagReversedZ;
++    if (capture.infiniteFar)
++      job.flags |= wivrn_depth::SlotFlagInfiniteFar;
 +    if (!(capture.push.flags & WivrnDepthSideBySide))
 +      job.flags |= wivrn_depth::SlotFlagStereoSpi;
++    if (capture.pose.valid)
++      job.flags |= wivrn_depth::SlotFlagCameraPose;
++    if (capture.pose.valid && capture.pose.hasDetectedClip)
++      job.flags |= wivrn_depth::SlotFlagDetectedClipZ;
 +
 +    return job;
 +  }
@@ -642,6 +1040,7 @@ index 0000000000000000000000000000000000000000..7a419a3894c33f63f2b5a5cbe22c65f9
 +    m_staged.colorFormat = capture.colorFormat;
 +    m_staged.depthFormat = capture.depthFormat;
 +    m_staged.reversedZ = capture.reversedZ;
++    m_staged.infiniteFar = capture.infiniteFar;
 +  }
 +
 +
@@ -655,6 +1054,7 @@ index 0000000000000000000000000000000000000000..7a419a3894c33f63f2b5a5cbe22c65f9
 +    if (auto* track = findOrAddTrack(depthImage)) {
 +      track->depthWrites = 0u;
 +      track->testedWrites = 0u;
++      track->pose = wivrn_depth::StereoPoseResult();
 +      if (hasClearVal) {
 +        track->reversedZ = clearVal < 0.5f;
 +        track->hasClearHint = true;
@@ -664,6 +1064,7 @@ index 0000000000000000000000000000000000000000..7a419a3894c33f63f2b5a5cbe22c65f9
 +    if (m_candidate.dirty && m_candidate.image.ptr() == depthImage) {
 +      m_candidate.dirty = false;
 +      m_candidate.image = nullptr;
++      m_candidate.pose = wivrn_depth::StereoPoseResult();
 +      m_candidateArea = 0u;
 +      m_candidateDepthWrites = 0u;
 +    }
@@ -701,8 +1102,11 @@ index 0000000000000000000000000000000000000000..7a419a3894c33f63f2b5a5cbe22c65f9
 +
 +          m_lastChosen = {
 +            true, m_staged.width, m_staged.height, m_staged.layers, m_staged.samples,
-+            m_staged.colorFormat, m_staged.depthFormat, m_staged.reversedZ,
-+            m_staged.depthWrites, "pre_clear"
++            m_staged.colorFormat, m_staged.depthFormat, m_staged.reversedZ, m_staged.infiniteFar,
++            m_staged.depthWrites, "pre_clear", ~0u, 0u,
++            { m_staged.job.nearZ[0], m_staged.job.nearZ[1] },
++            { m_staged.job.farZ[0],  m_staged.job.farZ[1]  },
++            m_staged.job.pose
 +          };
 +
 +          Job job = m_staged.job;
@@ -725,9 +1129,12 @@ index 0000000000000000000000000000000000000000..7a419a3894c33f63f2b5a5cbe22c65f9
 +      releaseStagedSlot();
 +      m_lastChosen = {
 +        true, capture.width, capture.height, capture.layers, capture.samples,
-+        capture.colorFormat, capture.depthFormat, capture.reversedZ,
++        capture.colorFormat, capture.depthFormat, capture.reversedZ, capture.infiniteFar,
 +        capture.depthWrites, "submit",
-+        m_candidate.passIdx, reinterpret_cast<uintptr_t>(m_candidate.image.ptr())
++        m_candidate.passIdx, reinterpret_cast<uintptr_t>(m_candidate.image.ptr()),
++        { capture.push.nearZ[0], capture.push.nearZ[1] },
++        { capture.push.farZ[0],  capture.push.farZ[1]  },
++        capture.pose
 +      };
 +      m_statSubmit++;
 +      resetFrameState(true);
@@ -743,8 +1150,11 @@ index 0000000000000000000000000000000000000000..7a419a3894c33f63f2b5a5cbe22c65f9
 +
 +      m_lastChosen = {
 +        true, m_staged.width, m_staged.height, m_staged.layers, m_staged.samples,
-+        m_staged.colorFormat, m_staged.depthFormat, m_staged.reversedZ,
-+        m_staged.depthWrites, "pre_clear"
++        m_staged.colorFormat, m_staged.depthFormat, m_staged.reversedZ, m_staged.infiniteFar,
++        m_staged.depthWrites, "pre_clear", ~0u, 0u,
++        { m_staged.job.nearZ[0], m_staged.job.nearZ[1] },
++        { m_staged.job.farZ[0],  m_staged.job.farZ[1]  },
++        m_staged.job.pose
 +      };
 +
 +      Job job = m_staged.job;
@@ -1071,12 +1481,40 @@ index 0000000000000000000000000000000000000000..7a419a3894c33f63f2b5a5cbe22c65f9
 +    dst.hdr.depthFormat = wivrn_depth::FormatLogDepth;
 +    dst.hdr.precisionBits = job.precision;
 +    dst.hdr.reserved0 = 0u;
-+    dst.hdr.nearZ[0] = job.nearZ;
-+    dst.hdr.nearZ[1] = job.nearZ;
-+    dst.hdr.farZ[0] = job.farZ;
-+    dst.hdr.farZ[1] = job.farZ;
++    dst.hdr.nearZ[0] = job.nearZ[0];
++    dst.hdr.nearZ[1] = job.nearZ[1];
++    dst.hdr.farZ[0] = job.farZ[0];
++    dst.hdr.farZ[1] = job.farZ[1];
 +    dst.hdr.payloadBytes = payloadBytes;
 +    dst.hdr.reserved1 = 0u;
++
++    if (job.pose.valid) {
++      std::memcpy(dst.hdr.viewMatrix, job.pose.viewMatrix, sizeof(dst.hdr.viewMatrix));
++      dst.hdr.poseFlags = job.pose.poseFlags;
++      dst.hdr.ipdWorld = job.pose.ipdWorld;
++
++      if (job.pose.hasDetectedClip) {
++        dst.hdr.detectedNearZ[0] = job.pose.detectedNearZ[0];
++        dst.hdr.detectedNearZ[1] = job.pose.detectedNearZ[1];
++        dst.hdr.detectedFarZ[0]  = job.pose.detectedFarZ[0];
++        dst.hdr.detectedFarZ[1]  = job.pose.detectedFarZ[1];
++      } else {
++        dst.hdr.detectedNearZ[0] = 0.0f;
++        dst.hdr.detectedNearZ[1] = 0.0f;
++        dst.hdr.detectedFarZ[0]  = 0.0f;
++        dst.hdr.detectedFarZ[1]  = 0.0f;
++      }
++    } else {
++      std::memset(dst.hdr.viewMatrix, 0, sizeof(dst.hdr.viewMatrix));
++      dst.hdr.poseFlags = 0u;
++      dst.hdr.ipdWorld = 0.0f;
++      dst.hdr.detectedNearZ[0] = 0.0f;
++      dst.hdr.detectedNearZ[1] = 0.0f;
++      dst.hdr.detectedFarZ[0]  = 0.0f;
++      dst.hdr.detectedFarZ[1]  = 0.0f;
++    }
++    dst.hdr.reserved2[0] = 0u;
++    dst.hdr.reserved2[1] = 0u;
 +
 +    __atomic_store_n(&dst.hdr.stateSeq, oddSeq + 1u, __ATOMIC_RELEASE);
 +
@@ -1217,12 +1655,38 @@ index 0000000000000000000000000000000000000000..7a419a3894c33f63f2b5a5cbe22c65f9
 +        " fmt=", uint32_t(m_lastChosen.colorFormat),
 +        " dfmt=", uint32_t(m_lastChosen.depthFormat),
 +        " reversed=", m_lastChosen.reversedZ ? 1 : 0,
++        " inf_far=", m_lastChosen.infiniteFar ? 1 : 0,
++        " near=[", m_lastChosen.nearZ[0], ",", m_lastChosen.nearZ[1], "]",
++        " far=[", m_lastChosen.farZ[0], ",", m_lastChosen.farZ[1], "]",
 +        " dw=", m_lastChosen.depthWrites,
 +        " via=", m_lastChosen.via,
 +        " pass=", int32_t(m_lastChosen.passIdx),
 +        " img=", m_lastChosen.imagePtr, "\n");
++
++      if (m_lastChosen.pose.valid) {
++        const auto& vm = m_lastChosen.pose.viewMatrix[0];
++        const float px = -(vm[0] * vm[3] + vm[4] * vm[7] + vm[8]  * vm[11]);
++        const float py = -(vm[1] * vm[3] + vm[5] * vm[7] + vm[9]  * vm[11]);
++        const float pz = -(vm[2] * vm[3] + vm[6] * vm[7] + vm[10] * vm[11]);
++        text += str::format(
++          "pose=ok flags=0x", std::hex, m_lastChosen.pose.poseFlags, std::dec,
++          " ipd=", m_lastChosen.pose.ipdWorld,
++          " eye0_pos=(", px, ",", py, ",", pz, ")",
++          " dnear=[", m_lastChosen.pose.detectedNearZ[0], ",", m_lastChosen.pose.detectedNearZ[1], "]",
++          " dfar=[", m_lastChosen.pose.detectedFarZ[0], ",", m_lastChosen.pose.detectedFarZ[1], "]",
++          " cache_hits=", m_statPoseCacheHit,
++          " cold_hits=", m_statPoseColdHit,
++          " split_hits=", m_statPoseSplitHit,
++          " misses=", m_statPoseMiss, "\n");
++      } else {
++        text += str::format(
++          "pose=none cache_hits=", m_statPoseCacheHit,
++          " cold_hits=", m_statPoseColdHit,
++          " split_hits=", m_statPoseSplitHit,
++          " misses=", m_statPoseMiss, "\n");
++      }
 +    } else {
-+      text += "chosen=none\n";
++      text += "chosen=none\npose=none\n";
 +    }
 +
 +    { uint32_t probeN = m_dbgProbeCount.load();
@@ -1335,6 +1799,8 @@ index 0000000000000000000000000000000000000000..7a419a3894c33f63f2b5a5cbe22c65f9
 +        " published=", count,
 +        " pre_clear=", m_statPreClear,
 +        " submit=", m_statSubmit,
++        " pose_hits(cache/cold/split/miss)=",
++        m_statPoseCacheHit, "/", m_statPoseColdHit, "/", m_statPoseSplitHit, "/", m_statPoseMiss,
 +        " latency_ms(avg/max)=", count ? double(sumUs) / count / 1000.0 : 0.0, "/", double(maxUs) / 1000.0,
 +        " dropped=", m_statDropped.exchange(0u),
 +        " no_slot=", m_statNoSlot,
@@ -1344,6 +1810,10 @@ index 0000000000000000000000000000000000000000..7a419a3894c33f63f2b5a5cbe22c65f9
 +      m_statSubmit = 0u;
 +      m_statNoSlot = 0u;
 +      m_statInactive = 0u;
++      m_statPoseCacheHit = 0u;
++      m_statPoseColdHit = 0u;
++      m_statPoseSplitHit = 0u;
++      m_statPoseMiss = 0u;
 +    }
 +
 +    m_nextLog = now + std::chrono::seconds(5);
@@ -1352,13 +1822,13 @@ index 0000000000000000000000000000000000000000..7a419a3894c33f63f2b5a5cbe22c65f9
 +}
 diff --git a/src/dxvk/dxvk_wivrn_depth.h b/src/dxvk/dxvk_wivrn_depth.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..645b735de3d0c048d7ba59d166a2ebf112d437b6
+index 0000000000000000000000000000000000000000..13fa595928aecc4e9f2534293193929ba6d7bd77
 --- /dev/null
 +++ b/src/dxvk/dxvk_wivrn_depth.h
-@@ -0,0 +1,440 @@
+@@ -0,0 +1,517 @@
 +#pragma once
 +
-+// Depth export for WiVRn Application SpaceWarp.
++// Depth & stereo camera pose export for WiVRn Application SpaceWarp.
 +//
 +// The scene pass that gaze VRS already identifies (RGBA16F, side-by-side or
 +// two layers) also carries the stereo depth buffer. To survive VRChat/Unity
@@ -1367,6 +1837,12 @@ index 0000000000000000000000000000000000000000..645b735de3d0c048d7ba59d166a2ebf1
 +// captures the best scene candidate right before it is cleared or discarded, and
 +// commits either a live Submit-time candidate or the staged pre-clear capture when
 +// Proton's vrclient calls FlushRenderingCommands().
++//
++// With DXVK_WIVRN_DEPTH_POSE=1 (default), DXVK also tracks reused Vertex Shader
++// constant buffers on the CS thread (zero GPU readback, no engine-specific
++// hard-coded offsets) to export the matching stereo World-to-View matrices and,
++// unless overridden via DXVK_WIVRN_DEPTH_NEAR/FAR, auto-detected projection clip
++// planes into WVD1 v2 SlotHeader.
 +//
 +// Everything is off unless DXVK_WIVRN_DEPTH=1.
 +
@@ -1379,6 +1855,8 @@ index 0000000000000000000000000000000000000000..645b735de3d0c048d7ba59d166a2ebf1
 +#include <vector>
 +
 +#include "dxvk_include.h"
++#include "dxvk_memory.h"
++#include "dxvk_wivrn_depth_pose.h"
 +#include "dxvk_wivrn_depth_shm.h"
 +
 +#include "../util/thread.h"
@@ -1395,29 +1873,32 @@ index 0000000000000000000000000000000000000000..645b735de3d0c048d7ba59d166a2ebf1
 +   * \brief Settings, read once from DXVK_WIVRN_DEPTH_* variables
 +   */
 +  struct DxvkWivrnDepthConfig {
-+    bool        enabled     = false;
-+    std::string shmPath     = "Z:\\dev\\shm\\wivrn_ext_depth";
-+    uint16_t    udpPort     = 9022u;
-+    VkFormat    colorFormat = VK_FORMAT_R16G16B16A16_SFLOAT; // 0 = any
-+    uint32_t    minWidth    = 1024u;
-+    bool        flipY       = true;   // VRChat's scene pass is stored bottom-up
-+    bool        swapEyes    = false;
-+    int32_t     reversedZ   = -1;     // -1 = from the depth clear value, default reversed
-+    float       nearZ       = 0.001f;  // VRChat with the forced 1 mm near clip
-+    float       farZ        = 1000.0f;
-+    bool        nearestOnly = false;
-+    bool        log         = false;
++    bool        enabled      = false;
++    std::string shmPath      = "Z:\\dev\\shm\\wivrn_ext_depth";
++    uint16_t    udpPort      = 9022u;
++    VkFormat    colorFormat  = VK_FORMAT_R16G16B16A16_SFLOAT; // 0 = any
++    uint32_t    minWidth     = 1024u;
++    bool        flipY        = true;   // VRChat's scene pass is stored bottom-up
++    bool        swapEyes     = false;
++    int32_t     reversedZ    = -1;     // -1 = from the depth clear value, default reversed
++    float       nearZ        = 0.001f; // default / fallback when not auto-detected
++    float       farZ         = 1000.0f;
++    bool        nearOverride = false;  // true if DXVK_WIVRN_DEPTH_NEAR was explicitly set
++    bool        farOverride  = false;  // true if DXVK_WIVRN_DEPTH_FAR was explicitly set
++    bool        pose         = true;   // export stereo camera pose (DXVK_WIVRN_DEPTH_POSE)
++    bool        nearestOnly  = false;
++    bool        log          = false;
 +    // Diagnostics (default on with DXVK_WIVRN_DEPTH_LOG=1): copy three raw
 +    // depth rows with a transfer op next to the shader, to tell an empty
 +    // depth buffer from a shader/descriptor problem.
-+    bool        probe       = false;
++    bool        probe        = false;
 +    // Diagnostics: capture the depth image of the N-th stereo pass of each
 +    // frame (index as in .status), ignoring the color filter. -1 = off.
-+    int32_t     forcePass   = -1;
++    int32_t     forcePass    = -1;
 +    // Treat a draw with depth test ALWAYS + depth write after depth-tested
 +    // writes as a depth clear (Unity clears single-pass stereo depth with
 +    // a fullscreen draw), capturing the depth before it.
-+    bool        drawClear   = true;
++    bool        drawClear    = true;
 +  };
 +
 +  const DxvkWivrnDepthConfig& dxvkWivrnDepthConfig();
@@ -1432,17 +1913,19 @@ index 0000000000000000000000000000000000000000..645b735de3d0c048d7ba59d166a2ebf1
 +   * Must match dxvk_wivrn_depth.glsl.
 +   */
 +  struct DxvkWivrnDepthPushData {
-+    uint32_t srcWidth;      // per eye
++    uint32_t srcWidth;       // per eye
 +    uint32_t srcHeight;
-+    uint32_t dstWidth;      // per eye, even
++    uint32_t dstWidth;       // per eye, even
 +    uint32_t dstHeight;
-+    uint32_t flags;         // DxvkWivrnDepthShaderFlag
++    uint32_t flags;          // DxvkWivrnDepthShaderFlag
 +    uint32_t samples;
 +    uint32_t qmax;
-+    float    nearZ;
-+    float    farZ;
-+    float    invLogRange;   // 1 / log2(far / near)
++    uint32_t pad0;
++    float    nearZ[2];
++    float    farZ[2];
++    float    invLogRange[2]; // 1 / log2(far / near)
 +  };
++  static_assert(sizeof(DxvkWivrnDepthPushData) == 56);
 +
 +  enum DxvkWivrnDepthShaderFlag : uint32_t {
 +    WivrnDepthFlipY       = 1u << 0,
@@ -1450,37 +1933,48 @@ index 0000000000000000000000000000000000000000..645b735de3d0c048d7ba59d166a2ebf1
 +    WivrnDepthSideBySide  = 1u << 2,
 +    WivrnDepthNearest     = 1u << 3,
 +    WivrnDepthSwapEyes    = 1u << 4,
++    WivrnDepthInfiniteFar = 1u << 5,
 +  };
 +
 +  /**
 +   * \brief Everything the context needs to record one capture
 +   */
 +  struct DxvkWivrnDepthCapture {
-+    uint32_t                  slot = 0u;
-+    Rc<DxvkImage>             image;
-+    Rc<DxvkBuffer>            buffer;
-+    const DxvkPipelineLayout* layout = nullptr;
-+    VkPipeline                pipeline = VK_NULL_HANDLE;
-+    DxvkWivrnDepthPushData    push = { };
-+    uint32_t                  groupsX = 0u;
-+    uint32_t                  groupsY = 0u;
-+    uint64_t                  area = 0u;
-+    uint32_t                  depthWrites = 0u;
-+    uint32_t                  width = 0u;
-+    uint32_t                  height = 0u;
-+    uint32_t                  layers = 0u;
-+    uint32_t                  samples = 0u;
-+    VkFormat                  colorFormat = VK_FORMAT_UNDEFINED;
-+    VkFormat                  depthFormat = VK_FORMAT_UNDEFINED;
-+    bool                      reversedZ = true;
-+    Rc<DxvkBuffer>            probeBuffer;
-+    uint32_t                  probeWidth = 0u;
-+    std::array<uint32_t, 3>   probeRows = { };
++    uint32_t                      slot = 0u;
++    Rc<DxvkImage>                 image;
++    Rc<DxvkBuffer>                buffer;
++    const DxvkPipelineLayout*     layout = nullptr;
++    VkPipeline                    pipeline = VK_NULL_HANDLE;
++    DxvkWivrnDepthPushData        push = { };
++    uint32_t                      groupsX = 0u;
++    uint32_t                      groupsY = 0u;
++    uint64_t                      area = 0u;
++    uint32_t                      depthWrites = 0u;
++    uint32_t                      width = 0u;
++    uint32_t                      height = 0u;
++    uint32_t                      layers = 0u;
++    uint32_t                      samples = 0u;
++    VkFormat                      colorFormat = VK_FORMAT_UNDEFINED;
++    VkFormat                      depthFormat = VK_FORMAT_UNDEFINED;
++    bool                          reversedZ = true;
++    bool                          infiniteFar = false;
++    wivrn_depth::StereoPoseResult pose;
++    Rc<DxvkBuffer>                probeBuffer;
++    uint32_t                      probeWidth = 0u;
++    std::array<uint32_t, 3>       probeRows = { };
 +  };
 +
 +  class DxvkWivrnDepth {
 +
 +  public:
++
++    struct VsCbSliceRef {
++      const DxvkBuffer*          buffer = nullptr;
++      Rc<DxvkResourceAllocation> storage;
++      VkDeviceSize               offset = 0u;
++      VkDeviceSize               length = 0u;
++      uint32_t                   slot = 0u;
++    };
 +
 +    explicit DxvkWivrnDepth(DxvkDevice* device);
 +    ~DxvkWivrnDepth();
@@ -1531,6 +2025,23 @@ index 0000000000000000000000000000000000000000..645b735de3d0c048d7ba59d166a2ebf1
 +            float                 vpMaxDepth);
 +
 +    /**
++     * \brief Fast check for whether the active pass still wants VS CB observations
++     */
++    bool wantsVsCbObservation() const {
++      return m_config.pose && !m_failed && m_activePass.active
++          && (m_activePass.colorMatches || m_config.forcePass >= 0)
++          && !m_activePass.poseLocked;
++    }
++
++    /**
++     * \brief Tracks VS constant buffer slices bound to a depth-tested draw
++     */
++    void observeVsCbs(
++      const VsCbSliceRef*         slices,
++            uint32_t              count,
++      const VkViewport&           viewport);
++
++    /**
 +     * \brief Closes the active pass and promotes it to candidate if it wrote depth
 +     */
 +    void finishActivePass();
@@ -1570,12 +2081,32 @@ index 0000000000000000000000000000000000000000..645b735de3d0c048d7ba59d166a2ebf1
 +
 +  private:
 +
++    static constexpr uint32_t SlotCount = 3u;
++    static constexpr uint32_t MaxTrackedDepthImages = 16u;
++    static constexpr uint32_t MaxTrackedVsCbs = 12u;
++    static constexpr uint32_t MaxScanCbBytes = 16384u;
++    static constexpr uint32_t MaxDiagPasses = 24u;
++    static constexpr uint32_t ProbeMaxWidth = 16384u;
++
 +    struct DepthImageTrack {
-+      const DxvkImage* image = nullptr;
-+      uint32_t         depthWrites = 0u;
-+      uint32_t         testedWrites = 0u;   // depth test on, compare op not ALWAYS
-+      bool             reversedZ = true;
-+      bool             hasClearHint = false;
++      const DxvkImage*              image = nullptr;
++      uint32_t                      depthWrites = 0u;
++      uint32_t                      testedWrites = 0u;   // depth test on, compare op not ALWAYS
++      bool                          reversedZ = true;
++      bool                          hasClearHint = false;
++      wivrn_depth::StereoPoseResult pose;
++    };
++
++    struct VsCbTrack {
++      const DxvkBuffer*          buffer = nullptr;
++      Rc<DxvkResourceAllocation> storage;
++      VkDeviceSize               offset = 0u;
++      VkDeviceSize               length = 0u;
++      uint32_t                   slot = 0u;
++      uint32_t                   useCount = 0u;
++      uint32_t                   firstDraw = 0u;
++      bool                       scanned = false;
++      uint8_t                    vpSide = 0u; // bit 0: left half, bit 1: right half
 +    };
 +
 +    struct PassDiag {
@@ -1615,27 +2146,33 @@ index 0000000000000000000000000000000000000000..645b735de3d0c048d7ba59d166a2ebf1
 +    };
 +
 +    struct ActivePass {
-+      bool          active = false;
-+      Rc<DxvkImage> image;
-+      VkExtent2D    extent = { };
-+      uint32_t      layers = 0u;
-+      VkFormat      colorFormat = VK_FORMAT_UNDEFINED;
-+      VkFormat      depthFormat = VK_FORMAT_UNDEFINED;
-+      bool          reversedZ = true;
-+      bool          colorMatches = false;
-+      uint32_t      passIdx = ~0u;
-+      uint32_t      passLogIdx = ~0u;
++      bool                          active = false;
++      Rc<DxvkImage>                 image;
++      VkExtent2D                    extent = { };
++      uint32_t                      layers = 0u;
++      VkFormat                      colorFormat = VK_FORMAT_UNDEFINED;
++      VkFormat                      depthFormat = VK_FORMAT_UNDEFINED;
++      bool                          reversedZ = true;
++      bool                          colorMatches = false;
++      uint32_t                      passIdx = ~0u;
++      uint32_t                      passLogIdx = ~0u;
++      std::array<VsCbTrack, MaxTrackedVsCbs> vsCbs = { };
++      uint32_t                      vsCbCount = 0u;
++      uint32_t                      poseObserveDraws = 0u;
++      wivrn_depth::StereoPoseResult pose;
++      bool                          poseLocked = false;
 +    };
 +
 +    struct Candidate {
-+      Rc<DxvkImage> image;
-+      VkExtent2D    extent = { };
-+      uint32_t      layers = 0u;
-+      VkFormat      colorFormat = VK_FORMAT_UNDEFINED;
-+      VkFormat      depthFormat = VK_FORMAT_UNDEFINED;
-+      bool          reversedZ = true;
-+      bool          dirty = false;
-+      uint32_t      passIdx = ~0u;
++      Rc<DxvkImage>                 image;
++      VkExtent2D                    extent = { };
++      uint32_t                      layers = 0u;
++      VkFormat                      colorFormat = VK_FORMAT_UNDEFINED;
++      VkFormat                      depthFormat = VK_FORMAT_UNDEFINED;
++      bool                          reversedZ = true;
++      bool                          dirty = false;
++      uint32_t                      passIdx = ~0u;
++      wivrn_depth::StereoPoseResult pose;
 +    };
 +
 +    struct ReadbackSlot {
@@ -1646,18 +2183,19 @@ index 0000000000000000000000000000000000000000..645b735de3d0c048d7ba59d166a2ebf1
 +    };
 +
 +    struct Job {
-+      uint32_t slot = 0u;
-+      uint16_t width = 0u;
-+      uint16_t height = 0u;
-+      uint8_t  precision = 0u;
-+      uint32_t flags = 0u;
-+      float    nearZ = 0.0f;
-+      float    farZ = 0.0f;
-+      uint64_t echoedServerFrame = 0u;
-+      int64_t  appDisplayTimeNs = 0;
-+      uint32_t qmax = 0u;
-+      uint32_t probeWidth = 0u;
-+      uint32_t probeRowCount = 0u;
++      uint32_t                      slot = 0u;
++      uint16_t                      width = 0u;
++      uint16_t                      height = 0u;
++      uint8_t                       precision = 0u;
++      uint32_t                      flags = 0u;
++      float                         nearZ[2] = { };
++      float                         farZ[2] = { };
++      uint64_t                      echoedServerFrame = 0u;
++      int64_t                       appDisplayTimeNs = 0;
++      uint32_t                      qmax = 0u;
++      uint32_t                      probeWidth = 0u;
++      uint32_t                      probeRowCount = 0u;
++      wivrn_depth::StereoPoseResult pose;
 +      std::chrono::steady_clock::time_point recorded;
 +    };
 +
@@ -1673,6 +2211,7 @@ index 0000000000000000000000000000000000000000..645b735de3d0c048d7ba59d166a2ebf1
 +      VkFormat colorFormat = VK_FORMAT_UNDEFINED;
 +      VkFormat depthFormat = VK_FORMAT_UNDEFINED;
 +      bool     reversedZ = true;
++      bool     infiniteFar = false;
 +    };
 +
 +    struct ChosenInfo {
@@ -1684,16 +2223,15 @@ index 0000000000000000000000000000000000000000..645b735de3d0c048d7ba59d166a2ebf1
 +      VkFormat    colorFormat = VK_FORMAT_UNDEFINED;
 +      VkFormat    depthFormat = VK_FORMAT_UNDEFINED;
 +      bool        reversedZ = true;
++      bool        infiniteFar = false;
 +      uint32_t    depthWrites = 0u;
 +      const char* via = "none";
 +      uint32_t    passIdx = ~0u;
 +      uintptr_t   imagePtr = 0u;
++      float       nearZ[2] = { };
++      float       farZ[2] = { };
++      wivrn_depth::StereoPoseResult pose;
 +    };
-+
-+    static constexpr uint32_t SlotCount = 3u;
-+    static constexpr uint32_t MaxTrackedDepthImages = 16u;
-+    static constexpr uint32_t MaxDiagPasses = 24u;
-+    static constexpr uint32_t ProbeMaxWidth = 16384u;
 +
 +    DxvkDevice*               m_device;
 +    const DxvkWivrnDepthConfig& m_config;
@@ -1704,6 +2242,9 @@ index 0000000000000000000000000000000000000000..645b735de3d0c048d7ba59d166a2ebf1
 +    uint64_t                  m_candidateArea = 0u;
 +    uint32_t                  m_candidateDepthWrites = 0u;
 +    StagedCapture             m_staged;
++
++    wivrn_depth::PoseOffsetCache m_poseCache;
++    std::vector<uint8_t>         m_cbScratch;
 +
 +    std::vector<PassDiag>     m_framePasses;
 +    std::vector<PassDiag>     m_lastFramePasses;
@@ -1746,6 +2287,10 @@ index 0000000000000000000000000000000000000000..645b735de3d0c048d7ba59d166a2ebf1
 +    uint32_t                  m_statInactive = 0u;
 +    uint32_t                  m_framePassCount = 0u;
 +    uint32_t                  m_statDrawClear = 0u;
++    uint32_t                  m_statPoseCacheHit = 0u;
++    uint32_t                  m_statPoseColdHit = 0u;
++    uint32_t                  m_statPoseSplitHit = 0u;
++    uint32_t                  m_statPoseMiss = 0u;
 +
 +    // Diagnostics of the last published frame (worker thread writes)
 +    std::atomic<uint32_t>     m_dbgCodeMin = { 0u };
@@ -1764,6 +2309,8 @@ index 0000000000000000000000000000000000000000..645b735de3d0c048d7ba59d166a2ebf1
 +    DepthImageTrack* findOrAddTrack(const DxvkImage* depthImage);
 +    const DepthImageTrack* findTrack(const DxvkImage* depthImage) const;
 +    uint32_t depthWritesFor(const DxvkImage* depthImage) const;
++    void releaseVsCbRefs(ActivePass& pass);
++    void resolveActivePassPose(ActivePass& pass);
 +    bool prepareCaptureFromCandidate(DxvkWivrnDepthCapture& capture);
 +    Job makeJob(const DxvkWivrnDepthCapture& capture) const;
 +    void releaseStagedSlot();
@@ -1796,12 +2343,865 @@ index 0000000000000000000000000000000000000000..645b735de3d0c048d7ba59d166a2ebf1
 +  };
 +
 +}
+diff --git a/src/dxvk/dxvk_wivrn_depth_pose.h b/src/dxvk/dxvk_wivrn_depth_pose.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..18f3d3e7a3736e32fc3c1cabee22bbeb168cdcd4
+--- /dev/null
++++ b/src/dxvk/dxvk_wivrn_depth_pose.h
+@@ -0,0 +1,847 @@
++#pragma once
++
++// Pure-C++ stereo camera pose and clip-plane extractor for DXVK WiVRn depth export.
++//
++// Scans cached copies of Vertex Shader constant buffers (zero GPU readback,
++// no engine-specific hard-coded byte offsets) to find left/right World-to-View
++// rigid matrices and matching projection clip planes.
++//
++// Canonical output convention:
++//   viewMatrix[e] is row-major 3x4: [R00,R01,R02,Tx, R10,R11,R12,Ty, R20,R21,R22,Tz]
++//   x_view = R * x_world + t, with view space +X right, +Y up, -Z forward.
++//   (LH world -> RH view has det(R) = -1, flagged via PoseFlagLeftHandedWorld.)
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <vector>
++
++#include "dxvk_wivrn_depth_shm.h"
++
++namespace dxvk::wivrn_depth {
++
++  struct Mat4 {
++    float m[16] = { };
++  };
++
++  struct PerspInfo {
++    bool  valid           = false;
++    bool  oblique         = false;
++    bool  viewPosZForward = false; // P[3,2] > 0 (+Z forward view space)
++    bool  hasClip         = false;
++    bool  reversedZ       = true;
++    bool  infiniteFar     = false;
++    float nearZ           = 0.0f;
++    float farZ            = 0.0f;
++  };
++
++  struct StereoPoseResult {
++    bool     valid             = false;
++    float    viewMatrix[2][12] = { };
++    uint32_t poseFlags         = 0u;
++    float    ipdWorld          = 0.0f;
++    bool     hasDetectedClip   = false;
++    bool     detectedReversedZ = true;
++    bool     infiniteFar       = false;
++    float    detectedNearZ[2]  = { };
++    float    detectedFarZ[2]   = { };
++    uint32_t vOffset           = 0u;
++    uint32_t pOffset           = 0u;
++    uint32_t vpOffset          = 0u;
++    bool     cbRowMajor        = true;
++  };
++
++  struct SingleEyeResult {
++    bool     valid           = false;
++    Mat4     view;
++    float    det             = 0.0f;
++    PerspInfo persp;
++    uint32_t vOffset         = 0u;
++    uint32_t pOffset         = 0u;
++    uint32_t vpOffset        = 0u;
++    bool     cbRowMajor      = true;
++  };
++
++  struct CbBlobView {
++    const uint8_t* data   = nullptr;
++    size_t         size   = 0u;
++    uint32_t       cbSize = 0u;
++    uint32_t       slot   = 0u;
++  };
++
++  struct PoseOffsetCacheEntry {
++    bool     valid      = false;
++    uint32_t cbSize     = 0u;
++    uint32_t slot       = 0u;
++    uint32_t vOffset    = 0u;
++    uint32_t pOffset    = 0u;
++    uint32_t vpOffset   = 0u;
++    bool     cbRowMajor = true;
++    bool     hasVP      = false;
++    uint32_t lastUse    = 0u;
++  };
++
++  class PoseOffsetCache {
++  public:
++    static constexpr size_t Capacity = 8u;
++
++    const PoseOffsetCacheEntry* find(uint32_t cbSize, uint32_t slot) const {
++      for (const auto& entry : m_entries) {
++        if (entry.valid && entry.cbSize == cbSize && entry.slot == slot)
++          return &entry;
++      }
++      return nullptr;
++    }
++
++    void update(uint32_t cbSize, uint32_t slot, const StereoPoseResult& res) {
++      if (!res.valid)
++        return;
++
++      uint32_t tick = ++m_tick;
++      PoseOffsetCacheEntry* target = nullptr;
++
++      for (auto& entry : m_entries) {
++        if (entry.valid && entry.cbSize == cbSize && entry.slot == slot) {
++          target = &entry;
++          break;
++        }
++        if (!entry.valid && !target)
++          target = &entry;
++      }
++
++      if (!target) {
++        target = &m_entries[0];
++        for (size_t i = 1u; i < Capacity; i++) {
++          if (m_entries[i].lastUse < target->lastUse)
++            target = &m_entries[i];
++        }
++      }
++
++      target->valid      = true;
++      target->cbSize     = cbSize;
++      target->slot       = slot;
++      target->vOffset    = res.vOffset;
++      target->pOffset    = res.pOffset;
++      target->vpOffset   = res.vpOffset;
++      target->cbRowMajor = res.cbRowMajor;
++      target->hasVP      = (res.poseFlags & PoseFlagVerifiedByVP) != 0u;
++      target->lastUse    = tick;
++    }
++
++    void touch(uint32_t cbSize, uint32_t slot) {
++      for (auto& entry : m_entries) {
++        if (entry.valid && entry.cbSize == cbSize && entry.slot == slot) {
++          entry.lastUse = ++m_tick;
++          return;
++        }
++      }
++    }
++
++    void invalidate(uint32_t cbSize, uint32_t slot) {
++      for (auto& entry : m_entries) {
++        if (entry.valid && entry.cbSize == cbSize && entry.slot == slot)
++          entry.valid = false;
++      }
++    }
++
++  private:
++    std::array<PoseOffsetCacheEntry, Capacity> m_entries = { };
++    uint32_t m_tick = 0u;
++  };
++
++  inline Mat4 loadMat4(const uint8_t* ptr, bool cbRowMajor) {
++    float raw[16];
++    std::memcpy(raw, ptr, sizeof(raw));
++    Mat4 out;
++    if (cbRowMajor) {
++      std::memcpy(out.m, raw, sizeof(raw));
++    } else {
++      for (int r = 0; r < 4; r++) {
++        for (int c = 0; c < 4; c++)
++          out.m[r * 4 + c] = raw[c * 4 + r];
++      }
++    }
++    return out;
++  }
++
++  inline Mat4 matMul(const Mat4& a, const Mat4& b) {
++    Mat4 out;
++    for (int r = 0; r < 4; r++) {
++      for (int c = 0; c < 4; c++) {
++        float sum = 0.0f;
++        for (int k = 0; k < 4; k++)
++          sum += a.m[r * 4 + k] * b.m[k * 4 + c];
++        out.m[r * 4 + c] = sum;
++      }
++    }
++    return out;
++  }
++
++  inline bool matMatches(const Mat4& a, const Mat4& b, float relTol = 2e-3f) {
++    double err2 = 0.0;
++    double norm2 = 0.0;
++    for (int i = 0; i < 16; i++) {
++      if (!std::isfinite(a.m[i]) || !std::isfinite(b.m[i]))
++        return false;
++      double d = double(a.m[i]) - double(b.m[i]);
++      double ref = double(b.m[i]);
++      err2 += d * d;
++      norm2 += ref * ref;
++    }
++    if (norm2 <= 1e-6)
++      return false;
++    return err2 <= double(relTol) * double(relTol) * norm2;
++  }
++
++  inline void negateViewZ(Mat4& v) {
++    for (int c = 0; c < 4; c++)
++      v.m[8 + c] = -v.m[8 + c];
++  }
++
++  inline void storeView3x4(const Mat4& v, float dst[12]) {
++    std::memcpy(dst, v.m, 12u * sizeof(float));
++  }
++
++  inline bool isRigidMat4(const Mat4& M, float& detOut) {
++    for (int i = 0; i < 16; i++) {
++      if (!std::isfinite(M.m[i]))
++        return false;
++    }
++
++    if (std::fabs(M.m[12]) > 1e-3f
++     || std::fabs(M.m[13]) > 1e-3f
++     || std::fabs(M.m[14]) > 1e-3f
++     || std::fabs(M.m[15] - 1.0f) > 1e-3f)
++      return false;
++
++    if (std::fabs(M.m[3]) > 1e7f
++     || std::fabs(M.m[7]) > 1e7f
++     || std::fabs(M.m[11]) > 1e7f)
++      return false;
++
++    for (int i = 0; i < 3; i++) {
++      for (int j = i; j < 3; j++) {
++        float d = M.m[i * 4 + 0] * M.m[j * 4 + 0]
++                + M.m[i * 4 + 1] * M.m[j * 4 + 1]
++                + M.m[i * 4 + 2] * M.m[j * 4 + 2];
++        float expected = (i == j) ? 1.0f : 0.0f;
++        if (std::fabs(d - expected) > 2e-3f)
++          return false;
++      }
++    }
++
++    float det =
++      M.m[0] * (M.m[5] * M.m[10] - M.m[6] * M.m[9]) -
++      M.m[1] * (M.m[4] * M.m[10] - M.m[6] * M.m[8]) +
++      M.m[2] * (M.m[4] * M.m[9]  - M.m[5] * M.m[8]);
++
++    if (std::fabs(std::fabs(det) - 1.0f) > 2e-3f)
++      return false;
++
++    detOut = det;
++    return true;
++  }
++
++  inline bool isPerspectiveMat4(const Mat4& P, PerspInfo& out) {
++    out = PerspInfo();
++
++    for (int i = 0; i < 16; i++) {
++      if (!std::isfinite(P.m[i]))
++        return false;
++    }
++
++    if (std::fabs(P.m[12]) > 1e-4f
++     || std::fabs(P.m[13]) > 1e-4f
++     || std::fabs(std::fabs(P.m[14]) - 1.0f) > 1e-3f
++     || std::fabs(P.m[15]) > 1e-4f)
++      return false;
++
++    float ax = std::fabs(P.m[0]);
++    float ay = std::fabs(P.m[5]);
++    if (ax < 0.05f || ax > 50.0f || ay < 0.05f || ay > 50.0f)
++      return false;
++
++    if (std::fabs(P.m[1]) > 1e-3f
++     || std::fabs(P.m[3]) > 1e-3f
++     || std::fabs(P.m[4]) > 1e-3f
++     || std::fabs(P.m[7]) > 1e-3f)
++      return false;
++
++    if (std::fabs(P.m[2]) > 5.0f || std::fabs(P.m[6]) > 5.0f)
++      return false;
++
++    out.valid = true;
++    out.oblique = std::fabs(P.m[8]) > 1e-3f || std::fabs(P.m[9]) > 1e-3f;
++    out.viewPosZForward = P.m[14] > 0.0f;
++
++    if (!out.oblique) {
++      // Rewrite NDC depth as d(z) = c0 + c1 / z for positive view depth z > 0.
++      const float s = P.m[14] < 0.0f ? -1.0f : 1.0f;
++      const float c0 = s * P.m[10];
++      const float c1 = P.m[11];
++
++      if (c1 > 0.0f && c0 <= 1e-5f && c0 > -0.5f) {
++        // Reversed-Z: d(n) = 1, d(f) = 0
++        out.reversedZ = true;
++        if (std::fabs(c0) < 1e-7f) {
++          out.infiniteFar = true;
++          out.nearZ = c1;
++          out.farZ = 0.0f;
++        } else if (c0 < 0.0f) {
++          out.infiniteFar = false;
++          out.nearZ = c1 / (1.0f - c0);
++          out.farZ = -c1 / c0;
++        }
++      } else if (c1 < 0.0f && c0 >= 1.0f - 1e-5f && c0 < 2.0f) {
++        // Standard-Z: d(n) = 0, d(f) = 1
++        out.reversedZ = false;
++        if (std::fabs(c0 - 1.0f) < 1e-7f) {
++          out.infiniteFar = true;
++          out.nearZ = -c1;
++          out.farZ = 0.0f;
++        } else if (c0 > 1.0f) {
++          out.infiniteFar = false;
++          out.nearZ = -c1 / c0;
++          out.farZ = -c1 / (c0 - 1.0f);
++        }
++      }
++
++      out.hasClip = std::isfinite(out.nearZ)
++        && out.nearZ >= 1e-4f && out.nearZ <= 10.0f
++        && (out.infiniteFar
++            || (std::isfinite(out.farZ)
++                && out.farZ > out.nearZ * 2.0f
++                && out.farZ <= 1e7f));
++      if (!out.hasClip) {
++        out.infiniteFar = false;
++        out.nearZ = 0.0f;
++        out.farZ = 0.0f;
++      }
++    }
++
++    return true;
++  }
++
++  inline bool checkStereoViewPair(
++    const Mat4& rawV0,
++    const Mat4& rawV1,
++          float det0,
++          float det1,
++          bool  swapEyes,
++          float& ipdOut) {
++    if (det0 * det1 <= 0.0f)
++      return false;
++
++    const Mat4& vL = swapEyes ? rawV1 : rawV0;
++    const Mat4& vR = swapEyes ? rawV0 : rawV1;
++
++    // trace(R_L^T * R_R) = sum_{r,c} R_L[r,c] * R_R[r,c]
++    // Even with det(R) = -1, R_L^T * R_R is in SO(3).
++    float tr = 0.0f;
++    for (int r = 0; r < 3; r++) {
++      for (int c = 0; c < 3; c++)
++        tr += vL.m[r * 4 + c] * vR.m[r * 4 + c];
++    }
++    float cosTheta = std::clamp((tr - 1.0f) * 0.5f, -1.0f, 1.0f);
++    if (cosTheta < 0.819f) // > ~35 degrees
++      return false;
++
++    // World eye position under World-to-View: p = -R^T * t
++    float pL[3], pR[3];
++    for (int c = 0; c < 3; c++) {
++      pL[c] = -(vL.m[0 + c] * vL.m[3] + vL.m[4 + c] * vL.m[7] + vL.m[8 + c] * vL.m[11]);
++      pR[c] = -(vR.m[0 + c] * vR.m[3] + vR.m[4 + c] * vR.m[7] + vR.m[8 + c] * vR.m[11]);
++    }
++
++    float dWorld[3] = { pR[0] - pL[0], pR[1] - pL[1], pR[2] - pL[2] };
++
++    // Baseline in left-eye view space: b = R_L * (p_R - p_L)
++    float bx = vL.m[0] * dWorld[0] + vL.m[1] * dWorld[1] + vL.m[2] * dWorld[2];
++    float by = vL.m[4] * dWorld[0] + vL.m[5] * dWorld[1] + vL.m[6] * dWorld[2];
++    float bz = vL.m[8] * dWorld[0] + vL.m[9] * dWorld[1] + vL.m[10] * dWorld[2];
++
++    float ipd = std::sqrt(bx * bx + by * by + bz * bz);
++    if (!std::isfinite(ipd) || ipd < 0.003f || ipd > 2.5f)
++      return false;
++
++    if (bx <= 0.0f)
++      return false;
++
++    float offAxis = std::sqrt(by * by + bz * bz);
++    if (offAxis > 0.35f * bx)
++      return false;
++
++    ipdOut = ipd;
++    return true;
++  }
++
++  namespace detail {
++
++    inline float ipdScore(float ipd) {
++      return std::fabs(std::log(ipd / 0.063f));
++    }
++
++    inline StereoPoseResult buildResult(
++      const Mat4&      rawV0,
++      const Mat4&      rawV1,
++            float      det0,
++            float      ipd,
++      const PerspInfo* p0,
++      const PerspInfo* p1,
++            bool       verifiedByVP,
++            bool       viewportSplit,
++            bool       swapEyes,
++            uint32_t   vOffset,
++            uint32_t   pOffset,
++            uint32_t   vpOffset,
++            bool       cbRowMajor) {
++      StereoPoseResult res;
++      res.valid = true;
++      res.ipdWorld = ipd;
++      res.vOffset = vOffset;
++      res.pOffset = pOffset;
++      res.vpOffset = vpOffset;
++      res.cbRowMajor = cbRowMajor;
++
++      Mat4 vL = swapEyes ? rawV1 : rawV0;
++      Mat4 vR = swapEyes ? rawV0 : rawV1;
++      float detEff = det0;
++
++      if (p0 && p0->viewPosZForward) {
++        negateViewZ(vL);
++        negateViewZ(vR);
++        detEff = -detEff;
++      }
++
++      storeView3x4(vL, res.viewMatrix[0]);
++      storeView3x4(vR, res.viewMatrix[1]);
++
++      if (verifiedByVP)
++        res.poseFlags |= PoseFlagVerifiedByVP;
++      if (detEff < 0.0f)
++        res.poseFlags |= PoseFlagLeftHandedWorld;
++      if (viewportSplit)
++        res.poseFlags |= PoseFlagViewportSplit;
++
++      if (p0 && p1) {
++        if (p0->oblique || p1->oblique)
++          res.poseFlags |= PoseFlagObliqueProj;
++
++        if (!p0->oblique && !p1->oblique && p0->hasClip && p1->hasClip
++         && p0->reversedZ == p1->reversedZ && p0->infiniteFar == p1->infiniteFar) {
++          res.hasDetectedClip = true;
++          res.detectedReversedZ = p0->reversedZ;
++          res.infiniteFar = p0->infiniteFar;
++          res.detectedNearZ[0] = swapEyes ? p1->nearZ : p0->nearZ;
++          res.detectedNearZ[1] = swapEyes ? p0->nearZ : p1->nearZ;
++          res.detectedFarZ[0]  = swapEyes ? p1->farZ  : p0->farZ;
++          res.detectedFarZ[1]  = swapEyes ? p0->farZ  : p1->farZ;
++        }
++      }
++
++      return res;
++    }
++
++    inline bool isBetterTier1(const StereoPoseResult& cand, const StereoPoseResult& best) {
++      if (!best.valid)
++        return true;
++      bool candOblique = (cand.poseFlags & PoseFlagObliqueProj) != 0u;
++      bool bestOblique = (best.poseFlags & PoseFlagObliqueProj) != 0u;
++      if (candOblique != bestOblique)
++        return !candOblique;
++      if (cand.hasDetectedClip != best.hasDetectedClip)
++        return cand.hasDetectedClip;
++      float cIpd = ipdScore(cand.ipdWorld);
++      float bIpd = ipdScore(best.ipdWorld);
++      if (std::fabs(cIpd - bIpd) > 1e-3f)
++        return cIpd < bIpd;
++      bool candLh = (cand.poseFlags & PoseFlagLeftHandedWorld) != 0u;
++      bool bestLh = (best.poseFlags & PoseFlagLeftHandedWorld) != 0u;
++      if (candLh != bestLh)
++        return candLh;
++      return false;
++    }
++
++    inline bool isBetterTier2(const StereoPoseResult& cand, const StereoPoseResult& best) {
++      if (!best.valid)
++        return true;
++      bool candLh = (cand.poseFlags & PoseFlagLeftHandedWorld) != 0u;
++      bool bestLh = (best.poseFlags & PoseFlagLeftHandedWorld) != 0u;
++      if (candLh != bestLh)
++        return candLh;
++      return ipdScore(cand.ipdWorld) < ipdScore(best.ipdWorld);
++    }
++
++    struct RigidPairCand {
++      uint32_t offset = 0u;
++      Mat4     v0;
++      Mat4     v1;
++      float    det0 = 0.0f;
++      float    ipd  = 0.0f;
++    };
++
++    struct PerspPairCand {
++      uint32_t  offset = 0u;
++      Mat4      p0;
++      Mat4      p1;
++      PerspInfo info0;
++      PerspInfo info1;
++    };
++
++    inline void scanLayout(
++      const uint8_t*    data,
++            size_t      size,
++            bool        cbRowMajor,
++            bool        swapEyes,
++            StereoPoseResult& bestTier1,
++            StereoPoseResult& bestTier2) {
++      if (size < 128u)
++        return;
++
++      constexpr size_t MaxRigidPairs = 32u;
++      constexpr size_t MaxPerspPairs = 16u;
++
++      std::array<RigidPairCand, MaxRigidPairs> rigids;
++      size_t rigidCount = 0u;
++      std::array<PerspPairCand, MaxPerspPairs> persps;
++      size_t perspCount = 0u;
++
++      for (size_t off = 0u; off + 128u <= size; off += 16u) {
++        Mat4 m0 = loadMat4(data + off, cbRowMajor);
++        float det0 = 0.0f;
++        if (isRigidMat4(m0, det0)) {
++          Mat4 m1 = loadMat4(data + off + 64u, cbRowMajor);
++          float det1 = 0.0f;
++          float ipd = 0.0f;
++          if (isRigidMat4(m1, det1) && checkStereoViewPair(m0, m1, det0, det1, swapEyes, ipd)) {
++            if (rigidCount < MaxRigidPairs)
++              rigids[rigidCount++] = { uint32_t(off), m0, m1, det0, ipd };
++          }
++          continue;
++        }
++
++        PerspInfo p0Info;
++        if (isPerspectiveMat4(m0, p0Info)) {
++          Mat4 m1 = loadMat4(data + off + 64u, cbRowMajor);
++          PerspInfo p1Info;
++          if (isPerspectiveMat4(m1, p1Info)
++           && p0Info.viewPosZForward == p1Info.viewPosZForward
++           && p0Info.oblique == p1Info.oblique) {
++            if (perspCount < MaxPerspPairs)
++              persps[perspCount++] = { uint32_t(off), m0, m1, p0Info, p1Info };
++          }
++        }
++      }
++
++      if (rigidCount == 0u)
++        return;
++
++      for (size_t r = 0u; r < rigidCount; r++) {
++        const auto& rc = rigids[r];
++        StereoPoseResult t2 = buildResult(rc.v0, rc.v1, rc.det0, rc.ipd,
++          nullptr, nullptr, false, false, swapEyes, rc.offset, 0u, 0u, cbRowMajor);
++        if (isBetterTier2(t2, bestTier2))
++          bestTier2 = t2;
++
++        for (size_t p = 0u; p < perspCount; p++) {
++          const auto& pc = persps[p];
++          Mat4 prod0 = matMul(pc.p0, rc.v0);
++          Mat4 prod1 = matMul(pc.p1, rc.v1);
++
++          for (size_t vpOff = 0u; vpOff + 128u <= size; vpOff += 16u) {
++            if (vpOff == rc.offset || vpOff == pc.offset)
++              continue;
++            Mat4 vp0 = loadMat4(data + vpOff, cbRowMajor);
++            if (!matMatches(prod0, vp0))
++              continue;
++            Mat4 vp1 = loadMat4(data + vpOff + 64u, cbRowMajor);
++            if (!matMatches(prod1, vp1))
++              continue;
++
++            StereoPoseResult t1 = buildResult(rc.v0, rc.v1, rc.det0, rc.ipd,
++              &pc.info0, &pc.info1, true, false, swapEyes,
++              rc.offset, pc.offset, uint32_t(vpOff), cbRowMajor);
++            if (isBetterTier1(t1, bestTier1))
++              bestTier1 = t1;
++          }
++        }
++      }
++    }
++
++  } // namespace detail
++
++  inline bool tryCachedStereoPose(
++    const uint8_t*              data,
++          size_t                size,
++    const PoseOffsetCacheEntry& entry,
++          bool                  swapEyes,
++          StereoPoseResult&     out) {
++    out = StereoPoseResult();
++    if (!data || !entry.valid)
++      return false;
++
++    if (size_t(entry.vOffset) + 128u > size)
++      return false;
++
++    Mat4 v0 = loadMat4(data + entry.vOffset, entry.cbRowMajor);
++    Mat4 v1 = loadMat4(data + entry.vOffset + 64u, entry.cbRowMajor);
++    float det0 = 0.0f, det1 = 0.0f, ipd = 0.0f;
++
++    if (!isRigidMat4(v0, det0) || !isRigidMat4(v1, det1)
++     || !checkStereoViewPair(v0, v1, det0, det1, swapEyes, ipd))
++      return false;
++
++    if (entry.hasVP) {
++      if (size_t(entry.pOffset) + 128u > size || size_t(entry.vpOffset) + 128u > size)
++        return false;
++
++      Mat4 p0 = loadMat4(data + entry.pOffset, entry.cbRowMajor);
++      Mat4 p1 = loadMat4(data + entry.pOffset + 64u, entry.cbRowMajor);
++      PerspInfo info0, info1;
++
++      if (!isPerspectiveMat4(p0, info0) || !isPerspectiveMat4(p1, info1)
++       || info0.viewPosZForward != info1.viewPosZForward
++       || info0.oblique != info1.oblique)
++        return false;
++
++      Mat4 vp0 = loadMat4(data + entry.vpOffset, entry.cbRowMajor);
++      Mat4 vp1 = loadMat4(data + entry.vpOffset + 64u, entry.cbRowMajor);
++
++      if (!matMatches(matMul(p0, v0), vp0) || !matMatches(matMul(p1, v1), vp1))
++        return false;
++
++      out = detail::buildResult(v0, v1, det0, ipd, &info0, &info1,
++        true, false, swapEyes, entry.vOffset, entry.pOffset, entry.vpOffset, entry.cbRowMajor);
++      return true;
++    }
++
++    out = detail::buildResult(v0, v1, det0, ipd, nullptr, nullptr,
++      false, false, swapEyes, entry.vOffset, 0u, 0u, entry.cbRowMajor);
++    return true;
++  }
++
++  inline bool extractStereoPoseFromCb(
++    const uint8_t*          data,
++          size_t            size,
++          bool              swapEyes,
++          StereoPoseResult& out) {
++    out = StereoPoseResult();
++    if (!data || size < 128u)
++      return false;
++
++    StereoPoseResult bestTier1;
++    StereoPoseResult bestTier2;
++
++    // Try HLSL cbuffer row-major layout first (mul(M, v) default).
++    detail::scanLayout(data, size, true, swapEyes, bestTier1, bestTier2);
++
++    // Try column-major layout if no Tier 1 proof was found yet.
++    if (!bestTier1.valid)
++      detail::scanLayout(data, size, false, swapEyes, bestTier1, bestTier2);
++
++    if (bestTier1.valid) {
++      out = bestTier1;
++      return true;
++    }
++
++    if (bestTier2.valid) {
++      out = bestTier2;
++      return true;
++    }
++
++    return false;
++  }
++
++  inline bool extractStereoPoseCrossCb(
++    const std::vector<CbBlobView>& blobs,
++          bool                     swapEyes,
++          StereoPoseResult&        out) {
++    out = StereoPoseResult();
++    if (blobs.size() < 2u)
++      return false;
++
++    StereoPoseResult bestTier1;
++
++    for (bool cbRowMajor : { true, false }) {
++      struct RigidEntry { size_t blobIdx; detail::RigidPairCand cand; };
++      struct PerspEntry { size_t blobIdx; detail::PerspPairCand cand; };
++
++      std::vector<RigidEntry> rigids;
++      std::vector<PerspEntry> persps;
++      rigids.reserve(16u);
++      persps.reserve(16u);
++
++      for (size_t b = 0u; b < blobs.size(); b++) {
++        const auto& blob = blobs[b];
++        if (!blob.data || blob.size < 128u)
++          continue;
++
++        for (size_t off = 0u; off + 128u <= blob.size; off += 16u) {
++          Mat4 m0 = loadMat4(blob.data + off, cbRowMajor);
++          float det0 = 0.0f;
++          if (isRigidMat4(m0, det0)) {
++            Mat4 m1 = loadMat4(blob.data + off + 64u, cbRowMajor);
++            float det1 = 0.0f, ipd = 0.0f;
++            if (isRigidMat4(m1, det1) && checkStereoViewPair(m0, m1, det0, det1, swapEyes, ipd)) {
++              if (rigids.size() < 32u)
++                rigids.push_back({ b, { uint32_t(off), m0, m1, det0, ipd } });
++            }
++            continue;
++          }
++
++          PerspInfo p0Info;
++          if (isPerspectiveMat4(m0, p0Info)) {
++            Mat4 m1 = loadMat4(blob.data + off + 64u, cbRowMajor);
++            PerspInfo p1Info;
++            if (isPerspectiveMat4(m1, p1Info)
++             && p0Info.viewPosZForward == p1Info.viewPosZForward
++             && p0Info.oblique == p1Info.oblique) {
++              if (persps.size() < 16u)
++                persps.push_back({ b, { uint32_t(off), m0, m1, p0Info, p1Info } });
++            }
++          }
++        }
++      }
++
++      if (rigids.empty() || persps.empty())
++        continue;
++
++      for (const auto& r : rigids) {
++        for (const auto& p : persps) {
++          Mat4 prod0 = matMul(p.cand.p0, r.cand.v0);
++          Mat4 prod1 = matMul(p.cand.p1, r.cand.v1);
++
++          for (size_t b = 0u; b < blobs.size(); b++) {
++            const auto& blob = blobs[b];
++            if (!blob.data || blob.size < 128u)
++              continue;
++
++            for (size_t vpOff = 0u; vpOff + 128u <= blob.size; vpOff += 16u) {
++              if ((b == r.blobIdx && vpOff == r.cand.offset)
++               || (b == p.blobIdx && vpOff == p.cand.offset))
++                continue;
++
++              Mat4 vp0 = loadMat4(blob.data + vpOff, cbRowMajor);
++              if (!matMatches(prod0, vp0))
++                continue;
++              Mat4 vp1 = loadMat4(blob.data + vpOff + 64u, cbRowMajor);
++              if (!matMatches(prod1, vp1))
++                continue;
++
++              StereoPoseResult t1 = detail::buildResult(
++                r.cand.v0, r.cand.v1, r.cand.det0, r.cand.ipd,
++                &p.cand.info0, &p.cand.info1, true, false, swapEyes,
++                r.cand.offset, p.cand.offset, uint32_t(vpOff), cbRowMajor);
++              if (detail::isBetterTier1(t1, bestTier1))
++                bestTier1 = t1;
++            }
++          }
++        }
++      }
++
++      if (bestTier1.valid) {
++        out = bestTier1;
++        return true;
++      }
++    }
++
++    return false;
++  }
++
++  inline bool extractSingleEyeViewFromCb(
++    const uint8_t*         data,
++          size_t           size,
++          SingleEyeResult& out) {
++    out = SingleEyeResult();
++    if (!data || size < 192u)
++      return false;
++
++    for (bool cbRowMajor : { true, false }) {
++      struct Rigid1 { uint32_t offset; Mat4 m; float det; };
++      struct Persp1 { uint32_t offset; Mat4 m; PerspInfo info; };
++
++      std::array<Rigid1, 32u> rigids;
++      size_t rigidCount = 0u;
++      std::array<Persp1, 16u> persps;
++      size_t perspCount = 0u;
++
++      for (size_t off = 0u; off + 64u <= size; off += 16u) {
++        Mat4 m = loadMat4(data + off, cbRowMajor);
++        float det = 0.0f;
++        if (isRigidMat4(m, det)) {
++          if (rigidCount < rigids.size())
++            rigids[rigidCount++] = { uint32_t(off), m, det };
++          continue;
++        }
++        PerspInfo info;
++        if (isPerspectiveMat4(m, info)) {
++          if (perspCount < persps.size())
++            persps[perspCount++] = { uint32_t(off), m, info };
++        }
++      }
++
++      SingleEyeResult best;
++      for (size_t r = 0u; r < rigidCount; r++) {
++        for (size_t p = 0u; p < perspCount; p++) {
++          Mat4 prod = matMul(persps[p].m, rigids[r].m);
++          for (size_t vpOff = 0u; vpOff + 64u <= size; vpOff += 16u) {
++            if (vpOff == rigids[r].offset || vpOff == persps[p].offset)
++              continue;
++            Mat4 vp = loadMat4(data + vpOff, cbRowMajor);
++            if (!matMatches(prod, vp))
++              continue;
++
++            bool candBetter = !best.valid
++              || (best.persp.oblique && !persps[p].info.oblique)
++              || (best.persp.oblique == persps[p].info.oblique && !best.persp.hasClip && persps[p].info.hasClip)
++              || (best.persp.oblique == persps[p].info.oblique && best.persp.hasClip == persps[p].info.hasClip
++                  && best.det > 0.0f && rigids[r].det < 0.0f);
++            if (candBetter) {
++              best.valid = true;
++              best.view = rigids[r].m;
++              best.det = rigids[r].det;
++              best.persp = persps[p].info;
++              best.vOffset = rigids[r].offset;
++              best.pOffset = persps[p].offset;
++              best.vpOffset = uint32_t(vpOff);
++              best.cbRowMajor = cbRowMajor;
++            }
++          }
++        }
++      }
++
++      if (best.valid) {
++        out = best;
++        return true;
++      }
++    }
++
++    return false;
++  }
++
++  inline bool pairSingleEyeViews(
++    const SingleEyeResult& left,
++    const SingleEyeResult& right,
++          bool             swapEyes,
++          StereoPoseResult& out) {
++    out = StereoPoseResult();
++    if (!left.valid || !right.valid)
++      return false;
++
++    if (left.persp.viewPosZForward != right.persp.viewPosZForward)
++      return false;
++
++    float ipd = 0.0f;
++    if (!checkStereoViewPair(left.view, right.view, left.det, right.det, swapEyes, ipd))
++      return false;
++
++    out = detail::buildResult(left.view, right.view, left.det, ipd,
++      &left.persp, &right.persp, true, true, swapEyes,
++      left.vOffset, left.pOffset, left.vpOffset, left.cbRowMajor);
++    return true;
++  }
++
++} // namespace dxvk::wivrn_depth
 diff --git a/src/dxvk/dxvk_wivrn_depth_shm.h b/src/dxvk/dxvk_wivrn_depth_shm.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..ad6a967d8b58555437ed7607e9fc9aa655c7bbe5
+index 0000000000000000000000000000000000000000..346c6cf18861c7577297fd4337fb4814ea2c9c23
 --- /dev/null
 +++ b/src/dxvk/dxvk_wivrn_depth_shm.h
-@@ -0,0 +1,116 @@
+@@ -0,0 +1,146 @@
 +#pragma once
 +
 +// WiVRn external depth ABI ("WVD1" shared memory ring + "WVDP" UDP ping).
@@ -1816,7 +3216,7 @@ index 0000000000000000000000000000000000000000..ad6a967d8b58555437ed7607e9fc9aa6
 +namespace dxvk::wivrn_depth {
 +
 +  constexpr uint32_t ShmMagic   = 0x31445657u; // "WVD1"
-+  constexpr uint32_t ShmVersion = 1u;
++  constexpr uint32_t ShmVersion = 2u;
 +  constexpr uint32_t NumSlots   = 4u;
 +  constexpr uint32_t MaxDim     = 512u;
 +  constexpr uint32_t MinDim     = 16u;
@@ -1830,13 +3230,24 @@ index 0000000000000000000000000000000000000000..ad6a967d8b58555437ed7607e9fc9aa6
 +  constexpr uint8_t MaxPrecision   = 16u;
 +
 +  enum SlotFlags : uint32_t {
-+    SlotFlagValid         = 1u << 0,
-+    SlotFlagReversedZ     = 1u << 1,
-+    SlotFlagInfiniteFar   = 1u << 2,
-+    SlotFlagDiscontinuity = 1u << 3,
-+    SlotFlagStereoSpi     = 1u << 4,
++    SlotFlagValid          = 1u << 0,
++    SlotFlagReversedZ      = 1u << 1,
++    SlotFlagInfiniteFar    = 1u << 2,
++    SlotFlagDiscontinuity  = 1u << 3,
++    SlotFlagStereoSpi      = 1u << 4,
 +    // producerTimestampNs holds the echoed ServerControl::appDisplayTimeNs
 +    SlotFlagAppDisplayTime = 1u << 5,
++    // viewMatrix[0..1], poseFlags and ipdWorld are valid
++    SlotFlagCameraPose     = 1u << 6,
++    // detectedNearZ[0..1] / detectedFarZ[0..1] are valid (detectedFarZ == 0 if SlotFlagInfiniteFar)
++    SlotFlagDetectedClipZ  = 1u << 7,
++  };
++
++  enum PoseFlags : uint32_t {
++    PoseFlagVerifiedByVP    = 1u << 0, // validated by P * V == VP
++    PoseFlagLeftHandedWorld = 1u << 1, // det(R) < 0 (e.g. Unity LH world -> RH view)
++    PoseFlagViewportSplit   = 1u << 2, // assembled from per-eye split viewports
++    PoseFlagObliqueProj     = 1u << 3, // P has non-zero oblique clip terms
 +  };
 +
 +  // Written only by the WiVRn server
@@ -1873,7 +3284,8 @@ index 0000000000000000000000000000000000000000..ad6a967d8b58555437ed7607e9fc9aa6
 +  };
 +
 +  struct alignas(64) SlotHeader {
-+    uint32_t stateSeq;         // seqlock: odd while writing
++    // Bytes 0..63 (unchanged from v1):
++    uint32_t stateSeq;            // seqlock: odd while writing
 +    uint32_t flags;
 +    uint64_t frameSeq;
 +    int64_t  producerTimestampNs;
@@ -1887,6 +3299,19 @@ index 0000000000000000000000000000000000000000..ad6a967d8b58555437ed7607e9fc9aa6
 +    float    farZ[2];
 +    uint32_t payloadBytes;
 +    uint32_t reserved1;
++
++    // Bytes 64..191 (v2 camera pose extension):
++    // Canonical row-major 3x4 World-to-View matrix per eye (0 = left, 1 = right):
++    //   [R00, R01, R02, Tx,  R10, R11, R12, Ty,  R20, R21, R22, Tz]
++    //   x_view = R * x_world + t, with view space +X right, +Y up, -Z forward.
++    // WiVRn server computes app-space locomotion delta as:
++    //   app_delta = E_prev * V_prev * inv(V_cur) * inv(E_cur)
++    float    viewMatrix[2][12];   // 64..159  (96 B)
++    uint32_t poseFlags;           // 160..163 (4 B)
++    float    ipdWorld;            // 164..167 (4 B) |p_R - p_L| in world units
++    float    detectedNearZ[2];    // 168..175 (8 B) extracted from P[e], 0 if unknown
++    float    detectedFarZ[2];     // 176..183 (8 B) extracted from P[e], 0 if unknown or infinite
++    uint32_t reserved2[2];        // 184..191 (8 B)
 +  };
 +
 +  struct alignas(64) Slot {
@@ -1911,10 +3336,15 @@ index 0000000000000000000000000000000000000000..ad6a967d8b58555437ed7607e9fc9aa6
 +  static_assert(sizeof(ServerControl) == 64);
 +  static_assert(offsetof(ServerControl, appDisplayTimeNs) == 48);
 +  static_assert(sizeof(ProducerHeader) == 64);
-+  static_assert(sizeof(SlotHeader) == 64);
++  static_assert(sizeof(SlotHeader) == 192);
++  static_assert(offsetof(SlotHeader, viewMatrix) == 64);
++  static_assert(offsetof(SlotHeader, poseFlags) == 160);
++  static_assert(offsetof(SlotHeader, ipdWorld) == 164);
++  static_assert(offsetof(SlotHeader, detectedNearZ) == 168);
++  static_assert(offsetof(SlotHeader, detectedFarZ) == 176);
 +  static_assert(offsetof(Shm, producer) == 64);
 +  static_assert(offsetof(Shm, slots) == 128);
-+  static_assert(sizeof(Slot) == 64 + MaxPixels * sizeof(uint16_t));
++  static_assert(sizeof(Slot) == 192 + MaxPixels * sizeof(uint16_t));
 +  static_assert(sizeof(UdpPacket) == 24);
 +
 +}
@@ -1952,10 +3382,10 @@ index 0000000000000000000000000000000000000000..96eb520a7df9e607b9e5d197e612fc73
 +#include "dxvk_wivrn_depth.glsl"
 diff --git a/src/dxvk/shaders/dxvk_wivrn_depth.glsl b/src/dxvk/shaders/dxvk_wivrn_depth.glsl
 new file mode 100644
-index 0000000000000000000000000000000000000000..389414b7391663c261c4a5841a4981024f8b46bb
+index 0000000000000000000000000000000000000000..1f3c6d5ee9efae8ab7e6d82b18041244efa8e69f
 --- /dev/null
 +++ b/src/dxvk/shaders/dxvk_wivrn_depth.glsl
-@@ -0,0 +1,140 @@
+@@ -0,0 +1,150 @@
 +// Downsamples a stereo depth buffer for WiVRn Application SpaceWarp.
 +//
 +// Output: planar uint16 codes, eye 0 then eye 1, dst_w x dst_h each,
@@ -1974,6 +3404,7 @@ index 0000000000000000000000000000000000000000..389414b7391663c261c4a5841a498102
 +#define FLAG_SIDE_BY_SIDE (1u << 2)
 +#define FLAG_NEAREST      (1u << 3)
 +#define FLAG_SWAP_EYES    (1u << 4)
++#define FLAG_INFINITE_FAR (1u << 5)
 +
 +layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 +
@@ -1995,9 +3426,10 @@ index 0000000000000000000000000000000000000000..389414b7391663c261c4a5841a498102
 +  uint  flags;
 +  uint  samples;
 +  uint  qmax;
-+  float near_z;
-+  float far_z;
-+  float inv_log_range;
++  uint  pad0;
++  vec2  near_z;
++  vec2  far_z;
++  vec2  inv_log_range;
 +} p;
 +
 +
@@ -2025,20 +3457,28 @@ index 0000000000000000000000000000000000000000..389414b7391663c261c4a5841a498102
 +}
 +
 +
-+uint encode(float d) {
-+  float n = p.near_z;
-+  float f = p.far_z;
++uint encode(float d, uint eye) {
++  float n = p.near_z[eye];
++  float f = p.far_z[eye];
 +  float z;
 +
-+  // D3D projection: standard d = f (z - n) / (z (f - n)),
-+  // reversed d = n (f - z) / (z (f - n)).
-+  if (reversed())
-+    z = d <= 0.0 ? f : (n * f) / (d * (f - n) + n);
-+  else
-+    z = d >= 1.0 ? f : (n * f) / (f - d * (f - n));
++  // D3D projection:
++  //   finite   standard d = f (z - n) / (z (f - n)), reversed d = n (f - z) / (z (f - n))
++  //   infinite standard d = 1 - n / z,               reversed d = n / z
++  if ((p.flags & FLAG_INFINITE_FAR) != 0u) {
++    if (reversed())
++      z = d <= 0.0 ? f : (n / d);
++    else
++      z = d >= 1.0 ? f : (n / (1.0 - d));
++  } else {
++    if (reversed())
++      z = d <= 0.0 ? f : (n * f) / (d * (f - n) + n);
++    else
++      z = d >= 1.0 ? f : (n * f) / (f - d * (f - n));
++  }
 +
 +  z = clamp(z, n, f);
-+  float u = clamp(log2(z / n) * p.inv_log_range, 0.0, 1.0);
++  float u = clamp(log2(z / n) * p.inv_log_range[eye], 0.0, 1.0);
 +  return uint(u * float(p.qmax) + 0.5);
 +}
 +
@@ -2076,7 +3516,7 @@ index 0000000000000000000000000000000000000000..389414b7391663c261c4a5841a498102
 +    }
 +  }
 +
-+  return encode(d);
++  return encode(d, eye);
 +}
 +
 +

@@ -1,0 +1,1838 @@
+diff --git a/src/d3d11/d3d11_buffer.cpp b/src/d3d11/d3d11_buffer.cpp
+index 41031b95031a96560d524d3b93a3763c6b4296ce..9ba019be3cadc79ff189aabec3899c9a282982f8 100644
+--- a/src/d3d11/d3d11_buffer.cpp
++++ b/src/d3d11/d3d11_buffer.cpp
+@@ -3,6 +3,8 @@
+ #include "d3d11_context_imm.h"
+ #include "d3d11_device.h"
+ 
++#include "../dxvk/dxvk_wivrn_depth.h"
++
+ namespace dxvk {
+   
+   D3D11Buffer::D3D11Buffer(
+@@ -35,6 +37,13 @@ namespace dxvk {
+       info.stages |= VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
+       info.access |= VK_ACCESS_INDEX_READ_BIT;
+     }
++
++    if (dxvkWivrnAvatarMvEnabled()
++     && (pDesc->BindFlags & (D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER))) {
++      info.usage  |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
++      info.stages |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
++      info.access |= VK_ACCESS_SHADER_READ_BIT;
++    }
+     
+     if (pDesc->BindFlags & D3D11_BIND_CONSTANT_BUFFER) {
+       info.usage  |= VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
+index 2120f7187a93e963d0007780db376acfa0bad3a0..d357f85efecea9c8f2767993dae1c25d29e5560f 100644
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -1089,6 +1089,19 @@ namespace dxvk {
+   }
+ 
+ 
++  void D3D11ImmediateContext::FlushForVr() {
++    if (!dxvkWivrnDepthEnabled())
++      return Flush();
++
++    D3D10DeviceLock lock = LockContext();
++
++    EmitCs([] (DxvkContext* ctx) {
++      ctx->wivrnDepthSubmit();
++    });
++    ExecuteFlush(GpuFlushType::ExplicitFlush, nullptr, true);
++  }
++
++
+   void D3D11ImmediateContext::ExecuteFlush(
+           GpuFlushType                FlushType,
+           HANDLE                      hEvent,
+diff --git a/src/d3d11/d3d11_context_imm.h b/src/d3d11/d3d11_context_imm.h
+index e5beec2595fe9019ae10c2f4c23f362706473cb6..2b6db95b0a4eb6398d8811e75ac7d84fb823fdd7 100644
+--- a/src/d3d11/d3d11_context_imm.h
++++ b/src/d3d11/d3d11_context_imm.h
+@@ -89,6 +89,9 @@ namespace dxvk {
+     void SynchronizeCsThread(
+             uint64_t                          SequenceNumber);
+ 
++    // Submit external depth and flush in the same context lock.
++    void FlushForVr();
++
+     D3D10Multithread& GetMultithread() {
+         return m_multithread;
+     }
+diff --git a/src/d3d11/d3d11_interop.cpp b/src/d3d11/d3d11_interop.cpp
+index 04fef383b8401ea1e2736229e2819f1c66e49f02..db814afcd9e5a74b72b11ce763fa3b12cfff931a 100644
+--- a/src/d3d11/d3d11_interop.cpp
++++ b/src/d3d11/d3d11_interop.cpp
+@@ -84,7 +84,7 @@ namespace dxvk {
+   
+   void STDMETHODCALLTYPE D3D11VkInterop::FlushRenderingCommands() {
+     auto immediateContext = m_device->GetContext();
+-    immediateContext->Flush();
++    immediateContext->FlushForVr();
+     immediateContext->SynchronizeCsThread(DxvkCsThread::SynchronizeAll);
+   }
+   
+diff --git a/src/d3d11/d3d11_shader.cpp b/src/d3d11/d3d11_shader.cpp
+index fca9bed6930d359aee3d33bcc317ca03a74588cc..0bd145395171e190481980b11df209cc8e802ced 100644
+--- a/src/d3d11/d3d11_shader.cpp
++++ b/src/d3d11/d3d11_shader.cpp
+@@ -5,6 +5,9 @@
+ #include "d3d11_device.h"
+ #include "d3d11_shader.h"
+ 
++#include "../dxvk/dxvk_wivrn_avatar_mv_dxbc.h"
++#include "../dxvk/dxvk_wivrn_depth.h"
++
+ namespace dxvk {
+ 
+   class D3D11ShaderConverter : public DxvkIrShaderConverter {
+@@ -169,6 +172,26 @@ namespace dxvk {
+       m_shader = pDevice->GetDXVKDevice()->createCachedShader(
+         ShaderKey.toString(), ModuleInfo, std::move(converter));
+     }
++
++    if (ShaderKey.stage() == VK_SHADER_STAGE_VERTEX_BIT
++     && m_shader != nullptr
++     && dxvkWivrnAvatarMvEnabled()
++     && !m_shader->hasAvatarMvInfo()) {
++      DxvkAvatarMvInfo mvInfo;
++      if (wivrn_avatar_mv::analyzeAvatarMvDxbc(pShaderBytecode, BytecodeLength, mvInfo)) {
++        mvInfo.modelCbSlot = D3D11ShaderResourceMapping::computeCbvBinding(
++          D3D11ShaderType::eVertex, mvInfo.modelCbSlot);
++        mvInfo.vpCbSlot = D3D11ShaderResourceMapping::computeCbvBinding(
++          D3D11ShaderType::eVertex, mvInfo.vpCbSlot);
++        if (mvInfo.hasCameraGlobals) {
++          for (auto& field : mvInfo.cameraFields)
++            field.slot = uint16_t(D3D11ShaderResourceMapping::computeCbvBinding(
++              D3D11ShaderType::eVertex, field.slot));
++        }
++        if (m_shader->setAvatarMvInfo(mvInfo))
++          dxvkWivrnNoteAvatarShader();
++      }
++    }
+   }
+ 
+ 
+diff --git a/src/d3d11/d3d11_texture.cpp b/src/d3d11/d3d11_texture.cpp
+index 19dd03fc4c85a7d6c7127e8915ad116d4ef70a6f..353e9289cf1baecb36170fbd6c1359fae1504730 100644
+--- a/src/d3d11/d3d11_texture.cpp
++++ b/src/d3d11/d3d11_texture.cpp
+@@ -112,6 +112,14 @@ namespace dxvk {
+                        |  VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+       imageInfo.access |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT
+                        |  VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
++
++      // WiVRn depth export samples depth buffers in compute and avatar MV fragment shaders
++      if (dxvkWivrnDepthEnabled()) {
++        imageInfo.usage  |= VK_IMAGE_USAGE_SAMPLED_BIT;
++        imageInfo.stages |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
++                         |  VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
++        imageInfo.access |= VK_ACCESS_SHADER_READ_BIT;
++      }
+     }
+     
+     if (m_desc.BindFlags & D3D11_BIND_UNORDERED_ACCESS) {
+diff --git a/src/dxvk/dxvk_buffer.cpp b/src/dxvk/dxvk_buffer.cpp
+index 907b318e22945381acb0609ebbf57eee987f6b20..9e1ed4358da1e2296612ca2424dbd5052b3205b6 100644
+--- a/src/dxvk/dxvk_buffer.cpp
++++ b/src/dxvk/dxvk_buffer.cpp
+@@ -5,6 +5,8 @@
+ #include <algorithm>
+ 
+ namespace dxvk {
++
++  std::atomic<uint64_t> DxvkBuffer::s_wivrnUniqueId = { 1u };
+   
+   DxvkBuffer::DxvkBuffer(
+           DxvkDevice*           device,
+@@ -16,7 +18,8 @@ namespace dxvk {
+     m_properties    (memFlags),
+     m_shaderStages  (util::shaderStages(createInfo.stages)),
+     m_sharingMode   (device->getSharingMode()),
+-    m_info          (createInfo) {
++    m_info          (createInfo),
++    m_wivrnUniqueId (s_wivrnUniqueId.fetch_add(1u, std::memory_order_relaxed)) {
+     m_allocator->registerResource(this);
+ 
+     // Assign debug name to buffer
+@@ -47,6 +50,7 @@ namespace dxvk {
+     m_shaderStages  (util::shaderStages(createInfo.stages)),
+     m_sharingMode   (device->getSharingMode()),
+     m_info          (createInfo),
++    m_wivrnUniqueId (s_wivrnUniqueId.fetch_add(1u, std::memory_order_relaxed)),
+     m_stableAddress (true) {
+     m_allocator->registerResource(this);
+ 
+diff --git a/src/dxvk/dxvk_buffer.h b/src/dxvk/dxvk_buffer.h
+index 003fb74cbe47ab14c027408b65343e1a526a3f45..e11e4b382c97e90c298ceb1f982ad4034f0ac357 100644
+--- a/src/dxvk/dxvk_buffer.h
++++ b/src/dxvk/dxvk_buffer.h
+@@ -320,6 +320,7 @@ namespace dxvk {
+ 
+       // Implicitly invalidate views
+       m_version += 1u;
++      wivrnMarkWritten();
+       return result;
+     }
+ 
+@@ -397,8 +398,21 @@ namespace dxvk {
+       return m_debugName.c_str();
+     }
+ 
++    /**
++     * \brief Monotonic unique buffer ID for ABA-free tracking
++     */
++    // Only read and changed on the command stream, like m_version.
++    uint64_t wivrnWriteVersion() const { return m_wivrnWriteVersion; }
++    void wivrnMarkWritten() { ++m_wivrnWriteVersion; }
++
++    uint64_t wivrnUniqueId() const {
++      return m_wivrnUniqueId;
++    }
++
+   private:
+ 
++    static std::atomic<uint64_t> s_wivrnUniqueId;
++
+     Rc<vk::DeviceFn>            m_vkd;
+     VkMemoryPropertyFlags       m_properties    = 0u;
+     VkShaderStageFlags          m_shaderStages  = 0u;
+@@ -406,6 +420,9 @@ namespace dxvk {
+ 
+     DxvkBufferCreateInfo        m_info          = { };
+ 
++    uint64_t                    m_wivrnUniqueId = 0u;
++    uint64_t                    m_wivrnWriteVersion = 0u;
++
+     uint32_t                    m_xfbStride     = 0u;
+     uint32_t                    m_version       = 0u;
+ 
+diff --git a/src/dxvk/dxvk_cmdlist.h b/src/dxvk/dxvk_cmdlist.h
+index 51b6c8457dedb781702b96cddea86c624ba90321..3814c348e6c689db3f320929089de6b4e28927c0 100644
+--- a/src/dxvk/dxvk_cmdlist.h
++++ b/src/dxvk/dxvk_cmdlist.h
+@@ -1005,6 +1005,13 @@ namespace dxvk {
+     }
+ 
+ 
++    void cmdSetFragmentShadingRate(
++      const VkExtent2D*                 fragmentSize,
++      const VkFragmentShadingRateCombinerOpKHR* combinerOps) {
++      m_vkd->vkCmdSetFragmentShadingRateKHR(getCmdBuffer(), fragmentSize, combinerOps);
++    }
++
++
+     void cmdSetDepthBias(
+             float                   depthBiasConstantFactor,
+             float                   depthBiasClamp,
+diff --git a/src/dxvk/dxvk_context.cpp b/src/dxvk/dxvk_context.cpp
+index ac7cc90fbe009c56f85aea979fd7e90d4cd0eeb8..d55e227c938406e8122c46a19404d92801804ae5 100644
+--- a/src/dxvk/dxvk_context.cpp
++++ b/src/dxvk/dxvk_context.cpp
+@@ -7,6 +7,7 @@
+ 
+ #include "dxvk_device.h"
+ #include "dxvk_context.h"
++#include "dxvk_gaze_dot.h"
+ 
+ namespace dxvk {
+   
+@@ -234,6 +235,9 @@ namespace dxvk {
+           VkDeviceSize          offset,
+           VkDeviceSize          length,
+           uint32_t              value) {
++    if (unlikely(m_wivrnDepth))
++      m_wivrnDepth->preserveAvatarBuffer(*this, buffer);
++
+     DxvkResourceAccess access(*buffer, offset, length,
+       VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+ 
+@@ -335,6 +339,10 @@ namespace dxvk {
+         util::invertComponentMapping(imageView->info().unpackSwizzle()));
+     }
+ 
++    if (unlikely(m_wivrnDepth && ((clearAspects | discardAspects) & VK_IMAGE_ASPECT_DEPTH_BIT)
++              && imageView && imageView->info().mipIndex == 0u))
++      this->wivrnDepthBeforeClear(imageView->image(), (clearAspects & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u, clearValue.depthStencil.depth);
++
+     // Check whether the render target view is an attachment
+     // of the current framebuffer and is included entirely.
+     // If not, we need to create a temporary framebuffer.
+@@ -384,6 +392,10 @@ namespace dxvk {
+           VkExtent3D            extent,
+           VkImageAspectFlags    aspect,
+           VkClearValue          value) {
++    if (unlikely(m_wivrnDepth && (aspect & VK_IMAGE_ASPECT_DEPTH_BIT)
++              && imageView && imageView->info().mipIndex == 0u))
++      this->wivrnDepthBeforeClear(imageView->image(), true, value.depthStencil.depth);
++
+     const VkImageUsageFlags viewUsage = imageView->info().usage;
+ 
+     if (aspect & VK_IMAGE_ASPECT_COLOR_BIT) {
+@@ -411,6 +423,9 @@ namespace dxvk {
+     const Rc<DxvkBuffer>&       srcBuffer,
+           VkDeviceSize          srcOffset,
+           VkDeviceSize          numBytes) {
++    if (unlikely(m_wivrnDepth))
++      m_wivrnDepth->preserveAvatarBuffer(*this, dstBuffer);
++
+     small_vector<DxvkResourceAccess, 2u> accessBatch;
+     accessBatch.emplace_back(*dstBuffer, dstOffset, numBytes, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+     accessBatch.emplace_back(*srcBuffer, srcOffset, numBytes, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+@@ -793,6 +808,9 @@ namespace dxvk {
+     if (!(imageUsage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)))
+       return;
+ 
++    if (unlikely(m_wivrnDepth && (image->formatInfo()->aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT)))
++      this->wivrnDepthBeforeClear(image, false, 0.0f);
++
+     // Perform store op optimization on bound render targets
+     VkImageSubresourceRange subresource = { };
+     subresource.aspectMask = image->formatInfo()->aspectMask;
+@@ -1291,7 +1309,12 @@ namespace dxvk {
+   
+   void DxvkContext::invalidateBuffer(
+     const Rc<DxvkBuffer>&           buffer,
+-          Rc<DxvkResourceAllocation>&& slice) {
++          Rc<DxvkResourceAllocation>&& slice,
++          bool                        relocating) {
++    // Do not inject transfers into DXVK's own relocation barrier sequence.
++    if (unlikely(m_wivrnDepth && !relocating))
++      m_wivrnDepth->preserveAvatarBuffer(*this, buffer);
++
+     Rc<DxvkResourceAllocation> prevAllocation = buffer->assignStorage(std::move(slice));
+     m_cmd->track(std::move(prevAllocation));
+ 
+@@ -1562,7 +1585,33 @@ namespace dxvk {
+   void DxvkContext::drawGeneric(
+           uint32_t                  count,
+     const T*                        draws) {
++    // Inspect direct geometry once, before committing graphics state. A
++    // pre-clear capture can end the render pass and dirty that state.
++    if (unlikely(m_wivrnDepth && count && draws)) {
++      const auto& ds = m_state.dyn.depthStencilState;
++      const auto& dsv = m_state.om.renderTargets.depth.view;
++      if (dsv && dsv->info().mipIndex == 0u && ds.depthTest() && ds.depthWrite()
++       && ds.depthCompareOp() == VK_COMPARE_OP_ALWAYS
++       && m_wivrnDepth->isClearDraw(dsv->image())) {
++        uint32_t vertices;
++        if constexpr (Indexed)
++          vertices = draws[0].indexCount;
++        else
++          vertices = draws[0].vertexCount;
++        this->wivrnDepthCheckClearDraw(dsv.ptr(), vertices, draws[0].instanceCount);
++      }
++    }
++
+     if (this->commitGraphicsState<Indexed, false>()) {
++      if constexpr (Indexed) {
++        if (unlikely(m_wivrnDepth && (m_wivrnDepth->wantsAvatarMvRecord()
++                                   || m_wivrnDepth->wantsAvatarCameraData()))) {
++          const auto& vs = m_state.gp.shaders.vs;
++          if (unlikely(vs != nullptr && vs->hasAvatarMvInfo()))
++            this->wivrnAvatarMvRecordDraws(count, draws);
++        }
++      }
++
+       if (count == 1u) {
+         // Most common case, just emit a single draw
+         if constexpr (Indexed) {
+@@ -2585,6 +2634,9 @@ namespace dxvk {
+           VkDeviceSize              offset,
+           VkDeviceSize              size,
+     const void*                     data) {
++    if (unlikely(m_wivrnDepth))
++      m_wivrnDepth->preserveAvatarBuffer(*this, buffer);
++
+     DxvkResourceAccess access(*buffer, offset, size,
+       VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+ 
+@@ -4627,6 +4679,13 @@ namespace dxvk {
+     if (!m_flags.test(DxvkContextFlag::GpRenderPassActive))
+       return false;
+ 
++    // Do not run the built-in null-export input-attachment copy inside an active
++    // gaze VRS render pass: its pipeline lacks RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT
++    // (VUID-vkCmdDraw-imageView-06183) and dynamic FSR state (invalidating m_gazeVrsDrawFull),
++    // and coarse shading would degrade the copied image.
++    if (unlikely(m_gazeVrsPass == DxvkGazeVrs::PrepareResult::Attach))
++      return false;
++
+     // Ignore non-2D image due to extra complexity
+     if (dstImage.info().type != VK_IMAGE_TYPE_2D
+      || srcImage.info().type != VK_IMAGE_TYPE_2D)
+@@ -5178,6 +5237,803 @@ namespace dxvk {
+   }
+ 
+ 
++  // Legacy does not enable separateDepthStencilLayouts. Keep the sampled
++  // descriptor depth-only, but transition both aspects of a packed format.
++  static DxvkResourceAccess wivrnDepthRead(DxvkImageView& view, VkPipelineStageFlags2 stage) {
++    auto range = view.imageSubresources();
++    range.aspectMask = view.image()->formatInfo()->aspectMask;
++    return DxvkResourceAccess(*view.image(), range, view.getLayout(),
++      stage, VK_ACCESS_2_SHADER_READ_BIT, false);
++  }
++
++
++  void DxvkContext::wivrnDepthDispatch(DxvkWivrnDepthCapture& capture) {
++    this->endCurrentPass(true);
++    this->invalidateState();
++
++    // Diagnostics: copy raw depth rows with a transfer op, independent of
++    // the shader, its view and its descriptor
++    if (capture.probeBuffer != nullptr && capture.probeWidth) {
++      VkImageSubresourceLayers probeLayers = { VK_IMAGE_ASPECT_DEPTH_BIT, 0u, 0u, 1u };
++      VkDeviceSize rowBytes = VkDeviceSize(capture.probeWidth) * sizeof(float);
++
++      for (uint32_t r = 0u; r < capture.probeRows.size(); r++) {
++        this->copyImageToBufferHw(capture.probeBuffer, rowBytes * r, 0u, 0u,
++          capture.image, probeLayers,
++          VkOffset3D { 0, int32_t(capture.probeRows[r]), 0 },
++          VkExtent3D { capture.probeWidth, 1u, 1u });
++      }
++
++      m_cmd->track(capture.probeBuffer, DxvkAccess::Write);
++    }
++
++    DxvkImageViewKey viewKey;
++    viewKey.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
++    viewKey.format = capture.image->info().format;
++    viewKey.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
++    viewKey.aspects = VK_IMAGE_ASPECT_DEPTH_BIT;
++    viewKey.mipIndex = 0u;
++    viewKey.mipCount = 1u;
++    viewKey.layerIndex = 0u;
++    viewKey.layerCount = capture.image->info().numLayers;
++
++    Rc<DxvkImageView> view = capture.image->createView(viewKey);
++
++    VkDeviceSize size = VkDeviceSize(capture.push.dstWidth)
++      * capture.push.dstHeight * 2u * sizeof(uint16_t);
++
++    small_vector<DxvkResourceAccess, 2u> accessBatch;
++    accessBatch.push_back(wivrnDepthRead(*view, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT));
++    accessBatch.emplace_back(*capture.buffer, 0u, size,
++      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT);
++
++    syncResources(DxvkCmdBuffer::ExecBuffer, accessBatch.size(), accessBatch.data());
++
++    m_cmd->cmdBindPipeline(DxvkCmdBuffer::ExecBuffer,
++      VK_PIPELINE_BIND_POINT_COMPUTE, capture.pipeline);
++
++    std::array<DxvkDescriptorWrite, 2u> descriptors = { };
++    descriptors[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
++    descriptors[0].descriptor = view->getDescriptor();
++    descriptors[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
++    descriptors[1].buffer = capture.buffer->getSliceInfo(0u, size);
++
++    m_cmd->bindResources(DxvkCmdBuffer::ExecBuffer, capture.layout,
++      descriptors.size(), descriptors.data(), sizeof(capture.push), &capture.push);
++
++    m_cmd->cmdDispatch(DxvkCmdBuffer::ExecBuffer, capture.groupsX, capture.groupsY, 2u);
++
++    // The worker polls the buffer's use count to know when the GPU is done
++    m_cmd->track(capture.image, DxvkAccess::Read);
++    m_cmd->track(capture.buffer, DxvkAccess::Write);
++
++    if (capture.avatarMv.active)
++      this->wivrnAvatarMvDispatch(capture, view);
++  }
++
++
++  void DxvkContext::wivrnAvatarMvRecordDraws(
++          uint32_t                            count,
++    const VkDrawIndexedIndirectCommand*       draws) {
++    if (!m_wivrnDepth || !draws || count == 0u)
++      return;
++
++    const auto& vs = m_state.gp.shaders.vs;
++    if (!vs)
++      return;
++
++    const auto& info = vs->avatarMvInfo();
++    if (!info.isMyAvatar)
++      return;
++
++    // Observe tagged draws even for small mirror targets excluded by the
++    // depth selector. No readback or change to the replay eligibility rules.
++    if (info.hasCameraGlobals && m_wivrnDepth->wantsAvatarCameraData()) {
++      std::array<float, 13> values = {};
++      size_t copied = 0;
++      for (size_t i = 0; i < info.cameraFields.size(); i++) {
++        const auto field = info.cameraFields[i];
++        if (field.slot >= m_uniformBuffers.size())
++          break;
++        const auto& slice = m_uniformBuffers[field.slot];
++        const VkDeviceSize offset = field.offsetFloats * sizeof(float);
++        const size_t width = info.CameraWidths[i];
++        if (!slice.defined() || offset + width * sizeof(float) > slice.length()
++         || copied + width > values.size())
++          break;
++        auto storage = slice.buffer()->storage();
++        if (!storage || !storage->mapPtr() || slice.buffer()->isInUse(DxvkAccess::Write))
++          break;
++        std::memcpy(values.data() + copied,
++          static_cast<const uint8_t*>(storage->mapPtr()) + slice.offset() + offset,
++          width * sizeof(float));
++        copied += width;
++      }
++      m_wivrnDepth->noteAvatarCamera(copied == values.size() ? &values : nullptr, count);
++    }
++    if (!m_wivrnDepth->wantsAvatarMvRecord())
++      return;
++
++    // Require ForwardBase-like opaque/cutout draw: no GS/tess, depthWrite on, TRIANGLE_LIST
++    if (m_state.gp.shaders.gs != nullptr
++     || m_state.gp.shaders.tcs != nullptr
++     || m_state.gp.shaders.tes != nullptr)
++      return;
++
++    if (!m_state.dyn.depthStencilState.depthWrite())
++      return;
++
++    if (m_state.gp.state.ia.primitiveTopology() != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST)
++      return;
++
++    const auto& dsv = m_state.om.framebufferInfo.getDepthTarget().view;
++    if (!dsv || dsv->image() != m_wivrnDepth->activeDepthImage())
++      return;
++
++    const auto& ibSlice = m_state.vi.indexBuffer;
++    const VkIndexType ibType = m_state.vi.indexType;
++    if (!ibSlice.defined() || (ibType != VK_INDEX_TYPE_UINT16 && ibType != VK_INDEX_TYPE_UINT32)) {
++      m_wivrnDepth->noteAvatarDrawSkippedEarly();
++      return;
++    }
++
++    // Match updateIndexBufferBinding. D3D11 allows an incomplete trailing
++    // element, but neither an index binding nor a scan may include it.
++    const VkDeviceSize indexSize = ibType == VK_INDEX_TYPE_UINT16 ? 2u : 4u;
++    const VkDeviceSize indexBytes = ibSlice.length() & ~(indexSize - 1u);
++    if (unlikely(indexBytes != ibSlice.length()))
++      m_wivrnDepth->noteAvatarIbTail();
++    if (!indexBytes || ibSlice.getSliceInfo().offset % indexSize
++     || !(ibSlice.buffer()->info().usage & VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) {
++      m_wivrnDepth->noteAvatarDrawSkippedEarly();
++      return;
++    }
++
++    // Locate POSITION0 attribute matching ISGN posLocation
++    bool foundPos = false;
++    uint32_t vbBinding = 0u;
++    uint32_t posOffset = 0u;
++    uint32_t posFormat = 0u;
++    uint32_t posBytes = 0u;
++
++    const uint32_t attrCount = m_state.gp.state.il.attributeCount();
++    for (uint32_t i = 0u; i < attrCount; i++) {
++      const auto& attr = m_state.gp.state.ilAttributes[i];
++      if (attr.location() == info.posLocation) {
++        VkFormat fmt = attr.format();
++        if (fmt == VK_FORMAT_R32G32B32_SFLOAT) {
++          posFormat = 0u;
++          posBytes = 12u;
++        } else if (fmt == VK_FORMAT_R32G32B32A32_SFLOAT) {
++          posFormat = 0u;
++          posBytes = 16u;
++        } else if (fmt == VK_FORMAT_R16G16B16A16_SFLOAT) {
++          posFormat = 1u;
++          posBytes = 8u;
++        } else {
++          break;
++        }
++
++        vbBinding = attr.binding();
++        posOffset = attr.offset();
++        foundPos = true;
++        break;
++      }
++    }
++
++    if (!foundPos || vbBinding >= m_state.vi.vertexBuffers.size()) {
++      m_wivrnDepth->noteAvatarDrawSkippedEarly();
++      return;
++    }
++
++    // Verify per-vertex input rate and resolve stride
++    uint32_t vbStride = m_state.vi.vertexStrides[vbBinding];
++    const uint32_t bindCount = m_state.gp.state.il.bindingCount();
++    for (uint32_t i = 0u; i < bindCount; i++) {
++      const auto& b = m_state.gp.state.ilBindings[i];
++      if (b.binding() == vbBinding) {
++        if (b.inputRate() != VK_VERTEX_INPUT_RATE_VERTEX) {
++          m_wivrnDepth->noteAvatarDrawSkippedEarly();
++          return;
++        }
++        if (vbStride == 0u)
++          vbStride = b.stride();
++        break;
++      }
++    }
++
++    const auto& vbSlice = m_state.vi.vertexBuffers[vbBinding];
++    if (!vbSlice.defined() || vbStride < posOffset + posBytes || vbSlice.length() < posOffset + posBytes
++     || !(vbSlice.buffer()->info().usage & VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) {
++      m_wivrnDepth->noteAvatarDrawSkippedEarly();
++      return;
++    }
++
++    // Sparse aliases, stream output and shader writes can bypass the
++    // transfer hooks. Keep the game's draw, omit only the optional replay.
++    auto unsafe = [] (const DxvkBufferCreateInfo& b) {
++      return (b.flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT)
++          || (b.access & (VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFORM_FEEDBACK_WRITE_BIT_EXT));
++    };
++    if (unsafe(vbSlice.buffer()->info()) || unsafe(ibSlice.buffer()->info())) {
++      m_wivrnDepth->noteAvatarUnsafeBuffer();
++      m_wivrnDepth->noteAvatarDrawSkippedEarly();
++      return;
++    }
++
++    // Snapshot curM and curVP directly from host-mapped VS constant buffers
++    if (info.modelCbSlot >= m_uniformBuffers.size() || info.vpCbSlot >= m_uniformBuffers.size()) {
++      m_wivrnDepth->noteAvatarDrawSkippedEarly();
++      return;
++    }
++
++    const auto& modelSlice = m_uniformBuffers[info.modelCbSlot];
++    const auto& vpSlice = m_uniformBuffers[info.vpCbSlot];
++    if (!modelSlice.defined() || !vpSlice.defined()) {
++      m_wivrnDepth->noteAvatarDrawSkippedEarly();
++      return;
++    }
++
++    auto modelStorage = modelSlice.buffer()->storage();
++    auto vpStorage = vpSlice.buffer()->storage();
++    if (!modelStorage || !modelStorage->mapPtr() || !vpStorage || !vpStorage->mapPtr()
++     || modelSlice.buffer()->isInUse(DxvkAccess::Write) || vpSlice.buffer()->isInUse(DxvkAccess::Write)) {
++      m_wivrnDepth->noteAvatarDrawSkippedEarly();
++      return;
++    }
++
++    const VkDeviceSize modelByteOff = VkDeviceSize(info.modelCbVec4Off) * 16u;
++    if (modelByteOff + 64u > modelSlice.length()) {
++      m_wivrnDepth->noteAvatarDrawSkippedEarly();
++      return;
++    }
++
++    float rawM[16];
++    std::memcpy(rawM,
++      static_cast<const uint8_t*>(modelStorage->mapPtr()) + modelSlice.offset() + modelByteOff,
++      sizeof(rawM));
++
++    const auto* vpBase = static_cast<const uint8_t*>(vpStorage->mapPtr()) + vpSlice.offset();
++    const uint32_t layers = m_wivrnDepth->activeLayers();
++    const float fbWidth = float(m_wivrnDepth->activeExtent().width);
++    const auto& viewport = m_state.vp.viewports[0];
++    const uint64_t ibId = ibSlice.buffer()->wivrnUniqueId();
++
++    for (uint32_t i = 0u; i < count; i++) {
++      const auto& cmd = draws[i];
++      if (cmd.indexCount == 0u || cmd.instanceCount == 0u)
++        continue;
++
++      if (uint64_t(cmd.firstIndex) + cmd.indexCount > indexBytes / indexSize) {
++        m_wivrnDepth->noteAvatarDrawSkippedEarly();
++        continue;
++      }
++
++      uint8_t eyes[2] = { 0u, 1u };
++      uint32_t eyeCount = 0u;
++
++      if (layers == 2u && cmd.instanceCount == 2u) {
++        eyes[0] = 0u;
++        eyes[1] = 1u;
++        eyeCount = 2u;
++      } else if (layers == 1u && cmd.instanceCount == 2u && info.vpIsStereoArray
++              && viewport.width > fbWidth * 0.6f) {
++        eyes[0] = 0u;
++        eyes[1] = 1u;
++        eyeCount = 2u;
++      } else if (cmd.instanceCount == 1u) {
++        eyes[0] = (layers == 2u)
++          ? uint8_t(cmd.firstInstance & 1u)
++          : ((viewport.x >= fbWidth * 0.5f) ? 1u : 0u);
++        eyeCount = 1u;
++      } else {
++        m_wivrnDepth->noteAvatarDrawSkippedEarly();
++        continue;
++      }
++
++      for (uint32_t e = 0u; e < eyeCount; e++) {
++        const uint8_t srcEye = eyes[e];
++        const uint32_t vpVec4 = info.vpCbVec4Off + ((info.vpIsStereoArray && srcEye == 1u) ? 4u : 0u);
++        const VkDeviceSize vpByteOff = VkDeviceSize(vpVec4) * 16u;
++
++        if (vpByteOff + 64u > vpSlice.length()) {
++          m_wivrnDepth->noteAvatarDrawSkippedEarly();
++          continue;
++        }
++
++        DxvkWivrnAvatarRecordedDraw rec;
++        rec.depthCookie = dsv->image()->cookie();
++        rec.ibSlice = ibSlice.subSlice(0u, indexBytes);
++        rec.ibType = ibType;
++        rec.ibId = ibId;
++        rec.firstIndex = cmd.firstIndex;
++        rec.indexCount = cmd.indexCount;
++        rec.vertexOffset = cmd.vertexOffset;
++        rec.vbSlice = vbSlice;
++        rec.posOffset = posOffset;
++        rec.vbStride = vbStride;
++        rec.posFormat = posFormat;
++        rec.srcEye = srcEye;
++        rec.passKind = info.passKind;
++
++        std::memcpy(rec.curM, rawM, sizeof(rec.curM));
++        std::memcpy(rec.curVP, vpBase + vpByteOff, sizeof(rec.curVP));
++
++        if (!dxvkWivrnNormalizeAvatarMatrices(rec.curM, rec.curVP,
++              info.modelRowMajorHint, info.vpRowMajorHint)) {
++          m_wivrnDepth->noteAvatarDrawSkippedEarly();
++          continue;
++        }
++
++        m_wivrnDepth->recordAvatarDraw(std::move(rec));
++      }
++    }
++  }
++
++
++  void DxvkContext::wivrnAvatarMvDispatch(
++          DxvkWivrnDepthCapture&              capture,
++    const Rc<DxvkImageView>&                  depthView) {
++    auto& mv = capture.avatarMv;
++    if (!mv.active)
++      return;
++
++    const VkDeviceSize ssboAlign = std::max<VkDeviceSize>(4u,
++      m_device->properties().core.properties.limits.minStorageBufferOffsetAlignment);
++
++    auto alignSsboSlice = [ssboAlign] (const DxvkBufferSlice& slice, uint32_t& outByteDelta) -> DxvkResourceBufferInfo {
++      DxvkResourceBufferInfo info = slice.getSliceInfo();
++      VkDeviceSize alignedOff = info.offset & ~(ssboAlign - 1u);
++      outByteDelta = uint32_t(info.offset - alignedOff);
++      info.offset = alignedOff;
++      info.gpuAddress -= outByteDelta;
++      info.size += outByteDelta;
++      return info;
++    };
++
++    // 1. Optional async IB [minV, maxV] scan for large shared DynamicVBO pools
++    if (!mv.ibMinMaxTasks.empty() && mv.ibMinMaxPipeline != VK_NULL_HANDLE) {
++      std::vector<DxvkResourceAccess> initBarriers;
++      for (const auto& t : mv.ibMinMaxTasks) {
++        if (t.initOutBuf && t.outBuf != nullptr) {
++          initBarriers.emplace_back(*t.outBuf, 0u, 8u,
++            VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
++        }
++      }
++
++      if (!initBarriers.empty()) {
++        syncResources(DxvkCmdBuffer::ExecBuffer, initBarriers.size(), initBarriers.data());
++        const uint32_t initVals[2] = { 0xffffffffu, 0u };
++        for (const auto& t : mv.ibMinMaxTasks) {
++          if (t.initOutBuf && t.outBuf != nullptr) {
++            auto dstInfo = t.outBuf->getSliceInfo(0u, 8u);
++            m_cmd->cmdUpdateBuffer(DxvkCmdBuffer::ExecBuffer, dstInfo.buffer, dstInfo.offset, 8u, initVals);
++          }
++        }
++      }
++
++      std::vector<DxvkResourceAccess> scanBarriers;
++      scanBarriers.reserve(mv.ibMinMaxTasks.size() * 2u);
++      for (const auto& t : mv.ibMinMaxTasks) {
++        scanBarriers.emplace_back(*t.ibSlice.buffer(), t.ibSlice.offset(), t.ibSlice.length(),
++          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT);
++        scanBarriers.emplace_back(*t.outBuf, 0u, 8u,
++          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
++          VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
++      }
++      syncResources(DxvkCmdBuffer::ExecBuffer, scanBarriers.size(), scanBarriers.data());
++
++      m_cmd->cmdBindPipeline(DxvkCmdBuffer::ExecBuffer,
++        VK_PIPELINE_BIND_POINT_COMPUTE, mv.ibMinMaxPipeline);
++
++      for (const auto& t : mv.ibMinMaxTasks) {
++        uint32_t byteDelta = 0u;
++        DxvkResourceBufferInfo ibInfo = alignSsboSlice(t.ibSlice, byteDelta);
++        const uint64_t ibByteOff64 = uint64_t(byteDelta) + uint64_t(t.firstIndex) * (t.isU16 ? 2u : 4u);
++        if (ibByteOff64 > UINT32_MAX || ibInfo.size > UINT32_MAX)
++          continue;
++
++        DxvkWivrnMvIbMinMaxPush push = { };
++        push.ibByteOffset = uint32_t(ibByteOff64);
++        push.indexCount = t.indexCount;
++        push.isU16 = t.isU16 ? 1u : 0u;
++        push.srcBufBytes = uint32_t(ibInfo.size);
++
++        std::array<DxvkDescriptorWrite, 2u> desc = { };
++        desc[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
++        desc[0].buffer = ibInfo;
++        desc[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
++        desc[1].buffer = t.outBuf->getSliceInfo(0u, 8u);
++
++        m_cmd->bindResources(DxvkCmdBuffer::ExecBuffer, mv.ibMinMaxLayout,
++          desc.size(), desc.data(), sizeof(push), &push);
++        m_cmd->cmdDispatch(DxvkCmdBuffer::ExecBuffer, (t.indexCount + 255u) / 256u, 1u, 1u);
++
++        m_cmd->track(t.ibSlice.buffer(), DxvkAccess::Read);
++        m_cmd->track(t.outBuf, DxvkAccess::Write);
++      }
++    }
++
++    // 2. Per-VbPoolKey compact float3 vertex extraction (at most once per mesh per frame)
++    if (!mv.extractTasks.empty() && mv.extractPosPipeline != VK_NULL_HANDLE) {
++      std::vector<DxvkResourceAccess> extractBarriers;
++      extractBarriers.reserve(mv.extractTasks.size() * 2u);
++
++      for (const auto& t : mv.extractTasks) {
++        extractBarriers.emplace_back(*t.vbSlice.buffer(), t.vbSlice.offset(), t.vbSlice.length(),
++          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT);
++        extractBarriers.emplace_back(*t.dstPosBuf, 0u, VkDeviceSize(t.vertCount) * 12u,
++          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT);
++      }
++      syncResources(DxvkCmdBuffer::ExecBuffer, extractBarriers.size(), extractBarriers.data());
++
++      m_cmd->cmdBindPipeline(DxvkCmdBuffer::ExecBuffer,
++        VK_PIPELINE_BIND_POINT_COMPUTE, mv.extractPosPipeline);
++
++      for (const auto& t : mv.extractTasks) {
++        uint32_t byteDelta = 0u;
++        DxvkResourceBufferInfo vbInfo = alignSsboSlice(t.vbSlice, byteDelta);
++
++        DxvkWivrnMvExtractPosPush push = { };
++        push.vbByteOffset = byteDelta + t.posOffset;
++        push.vbStride = t.vbStride;
++        push.srcBaseVertex = t.srcBaseVertex;
++        push.vertCount = t.vertCount;
++        push.posFormat = t.posFormat;
++        push.srcBufBytes = uint32_t(vbInfo.size);
++
++        std::array<DxvkDescriptorWrite, 2u> desc = { };
++        desc[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
++        desc[0].buffer = vbInfo;
++        desc[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
++        desc[1].buffer = t.dstPosBuf->getSliceInfo(0u, VkDeviceSize(t.vertCount) * 12u);
++
++        m_cmd->bindResources(DxvkCmdBuffer::ExecBuffer, mv.extractPosLayout,
++          desc.size(), desc.data(), sizeof(push), &push);
++        m_cmd->cmdDispatch(DxvkCmdBuffer::ExecBuffer, (t.vertCount + 63u) / 64u, 1u, 1u);
++
++        m_cmd->track(t.vbSlice.buffer(), DxvkAccess::Read);
++        m_cmd->track(t.dstPosBuf, DxvkAccess::Write);
++      }
++    }
++
++    if (mv.replayDraws.empty()
++     || mv.replayPipeline == VK_NULL_HANDLE
++     || mv.quantizePipeline == VK_NULL_HANDLE
++     || !mv.mvColorView || !mv.mvSampledView || !mv.mvDepthView
++     || !mv.drawDataBuf || !mv.mvReadbackBuf)
++      return;
++
++    // 3. Single low-res side-by-side Graphics RenderPass replaying Avatar meshes
++    const VkDeviceSize drawDataBytes =
++      VkDeviceSize(mv.drawEntries.size()) * sizeof(DxvkWivrnAvatarDrawGpuEntry);
++    std::memcpy(mv.drawDataBuf->mapPtr(0), mv.drawEntries.data(), size_t(drawDataBytes));
++
++    {
++      DxvkResourceAccess initAccess(*mv.mvReadbackBuf, 0u, DxvkWivrnAvatarMv::MvReadbackHeaderBytes,
++        VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
++      syncResources(DxvkCmdBuffer::ExecBuffer, 1u, &initAccess);
++
++      const uint32_t initBbox[12] = {
++        0xffffffffu, 0xffffffffu, 0u, 0u,
++        0xffffffffu, 0xffffffffu, 0u, 0u,
++      };
++      static_assert(sizeof(initBbox) == DxvkWivrnAvatarMv::MvReadbackHeaderBytes);
++      auto rbHdr = mv.mvReadbackBuf->getSliceInfo(0u, DxvkWivrnAvatarMv::MvReadbackHeaderBytes);
++      m_cmd->cmdUpdateBuffer(DxvkCmdBuffer::ExecBuffer, rbHdr.buffer, rbHdr.offset, sizeof(initBbox), initBbox);
++    }
++
++    std::vector<DxvkResourceAccess> replayBarriers;
++    replayBarriers.reserve(5u + mv.replayDraws.size() * 3u);
++    replayBarriers.emplace_back(*mv.mvReadbackBuf, 0u, DxvkWivrnAvatarMv::MvReadbackHeaderBytes,
++      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
++    replayBarriers.emplace_back(*mv.drawDataBuf, 0u, drawDataBytes,
++      VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT);
++    replayBarriers.push_back(wivrnDepthRead(*depthView, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT));
++    replayBarriers.emplace_back(*mv.mvColorView,
++      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, true);
++    replayBarriers.emplace_back(*mv.mvDepthView,
++      VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
++      VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, true);
++
++    std::vector<const DxvkBuffer*> seenPosBufs;
++    std::vector<const DxvkBuffer*> seenIbBufs;
++    seenPosBufs.reserve(32u);
++    seenIbBufs.reserve(16u);
++
++    auto addUniquePos = [&] (const Rc<DxvkBuffer>& b, uint32_t vertCount) {
++      if (std::find(seenPosBufs.begin(), seenPosBufs.end(), b.ptr()) == seenPosBufs.end()) {
++        seenPosBufs.push_back(b.ptr());
++        replayBarriers.emplace_back(*b, 0u, VkDeviceSize(vertCount) * 12u,
++          VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT, VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT);
++      }
++    };
++
++    for (const auto& rd : mv.replayDraws) {
++      addUniquePos(rd.curPosBuf, rd.vertCount);
++      addUniquePos(rd.prevPosBuf, rd.vertCount);
++      if (std::find(seenIbBufs.begin(), seenIbBufs.end(), rd.ibSlice.buffer().ptr()) == seenIbBufs.end()) {
++        seenIbBufs.push_back(rd.ibSlice.buffer().ptr());
++        replayBarriers.emplace_back(*rd.ibSlice.buffer(), 0u, rd.ibSlice.buffer()->info().size,
++          VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT, VK_ACCESS_2_INDEX_READ_BIT);
++      }
++    }
++
++    syncResources(DxvkCmdBuffer::ExecBuffer, replayBarriers.size(), replayBarriers.data());
++
++    VkRenderingAttachmentInfo colorAtt = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
++    colorAtt.imageView = mv.mvColorView->handle();
++    colorAtt.imageLayout = mv.mvColorView->getLayout();
++    colorAtt.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
++    colorAtt.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
++    colorAtt.clearValue.color.float32[0] = 0.0f;
++    colorAtt.clearValue.color.float32[1] = 0.0f;
++    colorAtt.clearValue.color.float32[2] = 0.0f;
++    colorAtt.clearValue.color.float32[3] = 0.0f;
++
++    VkRenderingAttachmentInfo depthAtt = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
++    depthAtt.imageView = mv.mvDepthView->handle();
++    depthAtt.imageLayout = mv.mvDepthView->getLayout();
++    depthAtt.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
++    depthAtt.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
++    depthAtt.clearValue.depthStencil.depth = capture.reversedZ ? 0.0f : 1.0f;
++    depthAtt.clearValue.depthStencil.stencil = 0u;
++
++    VkRenderingInfo renderInfo = { VK_STRUCTURE_TYPE_RENDERING_INFO };
++    renderInfo.renderArea = { { 0, 0 }, { mv.dstWidth * 2u, mv.dstHeight } };
++    renderInfo.layerCount = 1u;
++    renderInfo.colorAttachmentCount = 1u;
++    renderInfo.pColorAttachments = &colorAtt;
++    renderInfo.pDepthAttachment = &depthAtt;
++
++    m_cmd->cmdBeginRendering(DxvkCmdBuffer::ExecBuffer, &renderInfo);
++    m_cmd->cmdBindPipeline(DxvkCmdBuffer::ExecBuffer,
++      VK_PIPELINE_BIND_POINT_GRAPHICS, mv.replayPipeline);
++
++    std::array<DxvkDescriptorWrite, 3u> replayDesc = { };
++    replayDesc[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
++    replayDesc[0].buffer = mv.drawDataBuf->getSliceInfo(0u, drawDataBytes);
++    replayDesc[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
++    replayDesc[1].descriptor = depthView->getDescriptor();
++    replayDesc[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
++    replayDesc[2].buffer = mv.mvReadbackBuf->getSliceInfo(0u, DxvkWivrnAvatarMv::MvReadbackHeaderBytes);
++
++    uint32_t curEye = ~0u;
++    const DxvkBuffer* boundCurPos = nullptr;
++    const DxvkBuffer* boundPrevPos = nullptr;
++    VkBuffer boundIb = VK_NULL_HANDLE;
++    VkDeviceSize boundIbOff = 0u, boundIbSize = 0u;
++    VkIndexType boundIbType = VK_INDEX_TYPE_MAX_ENUM;
++
++    for (size_t i = 0u; i < mv.replayDraws.size(); i++) {
++      const auto& rd = mv.replayDraws[i];
++
++      if (curEye != rd.dstEye) {
++        curEye = rd.dstEye;
++        VkViewport vp = {
++          float(curEye * mv.dstWidth), 0.0f,
++          float(mv.dstWidth), float(mv.dstHeight),
++          0.0f, 1.0f
++        };
++        VkRect2D sc = {
++          { int32_t(curEye * mv.dstWidth), 0 },
++          { mv.dstWidth, mv.dstHeight }
++        };
++        m_cmd->cmdSetViewport(1u, &vp);
++        m_cmd->cmdSetScissor(1u, &sc);
++      }
++
++      DxvkWivrnMvReplayPush push = { };
++      push.drawIdx = rd.drawEntryIdx;
++      push.dstEye = rd.dstEye;
++      push.srcW = capture.push.srcWidth;
++      push.srcH = capture.push.srcHeight;
++      push.dstW = mv.dstWidth;
++      push.dstH = mv.dstHeight;
++      push.flags = capture.push.flags;
++      push.samples = capture.push.samples;
++      push.nearZ = capture.push.nearZ[rd.dstEye];
++      push.farZ = capture.push.farZ[rd.dstEye];
++      push.maxLocalJump = capture.avatarMvMaxJump;
++      push.depthTol = capture.avatarMvDepthTol;
++      push.maxResidual = capture.avatarMvMaxResidual;
++      push.absoluteXY = capture.avatarMvAbsolute;
++      push.collectStats = capture.avatarMvStats;
++
++      if (i == 0u) {
++        m_cmd->bindResources(DxvkCmdBuffer::ExecBuffer, mv.replayLayout,
++          replayDesc.size(), replayDesc.data(), sizeof(push), &push);
++      } else {
++        m_cmd->bindResources(DxvkCmdBuffer::ExecBuffer, mv.replayLayout,
++          0u, nullptr, sizeof(push), &push);
++      }
++
++      if (boundCurPos != rd.curPosBuf.ptr() || boundPrevPos != rd.prevPosBuf.ptr()) {
++        boundCurPos = rd.curPosBuf.ptr();
++        boundPrevPos = rd.prevPosBuf.ptr();
++        auto cInfo = rd.curPosBuf->getSliceInfo(0u, VkDeviceSize(rd.vertCount) * 12u);
++        auto pInfo = rd.prevPosBuf->getSliceInfo(0u, VkDeviceSize(rd.vertCount) * 12u);
++        VkBuffer handles[2] = { cInfo.buffer, pInfo.buffer };
++        VkDeviceSize offsets[2] = { cInfo.offset, pInfo.offset };
++        VkDeviceSize sizes[2] = { cInfo.size, pInfo.size };
++        m_cmd->cmdBindVertexBuffers(0u, 2u, handles, offsets, sizes, nullptr);
++      }
++
++      auto ibInfo = rd.ibSlice.getSliceInfo();
++      if (boundIb != ibInfo.buffer || boundIbOff != ibInfo.offset
++       || boundIbSize != ibInfo.size || boundIbType != rd.ibType) {
++        boundIb = ibInfo.buffer;
++        boundIbOff = ibInfo.offset;
++        boundIbSize = ibInfo.size;
++        boundIbType = rd.ibType;
++        m_cmd->cmdBindIndexBuffer2(ibInfo.buffer, ibInfo.offset, ibInfo.size, rd.ibType);
++      }
++
++      m_cmd->cmdDrawIndexed(rd.indexCount, 1u, rd.firstIndex, rd.replayVertexOffset, 0u);
++    }
++
++    m_cmd->cmdEndRendering(DxvkCmdBuffer::ExecBuffer);
++
++    m_cmd->track(mv.mvImage, DxvkAccess::Write);
++    m_cmd->track(mv.mvDepthImage, DxvkAccess::Write);
++    m_cmd->track(mv.drawDataBuf, DxvkAccess::Read);
++    for (const auto& rd : mv.replayDraws) {
++      m_cmd->track(rd.curPosBuf, DxvkAccess::Read);
++      m_cmd->track(rd.prevPosBuf, DxvkAccess::Read);
++      m_cmd->track(rd.ibSlice.buffer(), DxvkAccess::Read);
++    }
++
++    // 4. Quantize & tight per-eye bbox compute dispatch into shared readback buffer
++    const VkDeviceSize rbTotalSize = DxvkWivrnAvatarMv::MvReadbackHeaderBytes
++      + VkDeviceSize(mv.dstWidth) * mv.dstHeight * 2u * sizeof(uint32_t);
++
++    small_vector<DxvkResourceAccess, 2u> quantBarriers;
++    quantBarriers.emplace_back(*mv.mvSampledView,
++      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT, false);
++    quantBarriers.emplace_back(*mv.mvReadbackBuf, 0u, rbTotalSize,
++      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
++      VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
++    syncResources(DxvkCmdBuffer::ExecBuffer, quantBarriers.size(), quantBarriers.data());
++
++    m_cmd->cmdBindPipeline(DxvkCmdBuffer::ExecBuffer,
++      VK_PIPELINE_BIND_POINT_COMPUTE, mv.quantizePipeline);
++
++    DxvkWivrnMvQuantizePush qPush = { };
++    qPush.dstW = mv.dstWidth;
++    qPush.dstH = mv.dstHeight;
++    qPush.invMaxAbsNdc = 0.5f; // 1.0 / 2.0
++    qPush.pad0 = 0u;
++
++    std::array<DxvkDescriptorWrite, 2u> qDesc = { };
++    qDesc[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
++    qDesc[0].descriptor = mv.mvSampledView->getDescriptor();
++    qDesc[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
++    qDesc[1].buffer = mv.mvReadbackBuf->getSliceInfo(0u, rbTotalSize);
++
++    m_cmd->bindResources(DxvkCmdBuffer::ExecBuffer, mv.quantizeLayout,
++      qDesc.size(), qDesc.data(), sizeof(qPush), &qPush);
++    m_cmd->cmdDispatch(DxvkCmdBuffer::ExecBuffer,
++      (mv.dstWidth + 7u) / 8u, (mv.dstHeight + 7u) / 8u, 2u);
++
++    m_cmd->track(mv.mvImage, DxvkAccess::Read);
++    m_cmd->track(mv.mvReadbackBuf, DxvkAccess::Write);
++  }
++
++
++  void DxvkContext::wivrnDepthObserveVsCbs() {
++    if (!m_wivrnDepth || !m_state.gp.pipeline)
++      return;
++
++    const auto* layout = m_state.gp.pipeline->getLayout();
++    auto range = layout->getReadOnlyResourcesForStage(VK_SHADER_STAGE_VERTEX_BIT);
++
++    std::array<DxvkWivrnDepth::VsCbSliceRef, 16u> refs;
++    uint32_t refCount = 0u;
++
++    for (uint32_t j = 0u; j < range.bindingCount && refCount < refs.size(); j++) {
++      const auto& binding = range.bindings[j];
++
++      if (!binding.isUniformBuffer())
++        continue;
++
++      uint32_t slot = binding.getResourceIndex();
++      const auto& slice = m_uniformBuffers[slot];
++
++      if (!slice.defined() || slice.length() < 64u)
++        continue;
++
++      auto storage = slice.buffer()->storage();
++      if (!storage || !storage->mapPtr())
++        continue;
++
++      refs[refCount++] = { slice.buffer(), std::move(storage), slice.offset(), slice.length(), slot };
++    }
++
++    if (refCount)
++      m_wivrnDepth->observeVsCbs(refs.data(), refCount, m_state.vp.viewports[0]);
++  }
++
++
++  void DxvkContext::wivrnDepthCheckClearDraw(
++    const DxvkImageView*          depthView,
++          uint32_t                vertices,
++          uint32_t                instances) {
++    const auto& gp = m_state.gp;
++    const auto topology = gp.state.ia.primitiveTopology();
++    const bool simple =
++      (topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST && (vertices == 3 || vertices == 6))
++      || (topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP && (vertices == 3 || vertices == 4));
++
++    // A Unity clear can cover either one side-by-side eye or the whole
++    // attachment. Reject a clipped viewport even if its scissor is large,
++    // and vice versa. D3D viewports can have negative Vulkan height.
++    auto coversEye = [&] {
++      const auto extent = depthView->mipLevelExtent(0);
++      const float w = float(extent.width);
++      const float h = float(extent.height);
++      const bool stereo = depthView->info().layerCount == 1 && w >= h;
++      for (uint32_t i = 0; i < m_state.vp.viewportCount; i++) {
++        const auto& v = m_state.vp.viewports[i];
++        const auto& s = m_state.vp.scissorRects[i];
++        const float top = std::max(std::min(v.y, v.y + v.height), float(s.offset.y));
++        const float bottom = std::min(std::max(v.y, v.y + v.height), float(s.offset.y) + s.extent.height);
++        if (top > 0.5f || bottom < h - 0.5f)
++          continue;
++        const float left = std::max(v.x, float(s.offset.x));
++        const float right = std::min(v.x + v.width, float(s.offset.x) + s.extent.width);
++        const float eyeWidth = stereo ? w * 0.5f : w;
++        if ((left <= 0.5f && right >= eyeWidth - 0.5f)
++         || (right >= w - 0.5f && left <= w - eyeWidth + 0.5f))
++          return true;
++      }
++      return false;
++    };
++
++    if (!simple || !instances || instances > 2 || !gp.shaders.vs
++     || gp.shaders.vs->hasAvatarMvInfo() || gp.shaders.gs || gp.shaders.tcs
++     || gp.shaders.tes || !coversEye()) {
++      m_wivrnDepth->noteRejectedClearDraw();
++      return;
++    }
++
++    m_wivrnDepth->noteDrawClear();
++    this->wivrnDepthBeforeClear(depthView->image(), false, 0.f, true);
++  }
++
++
++  void DxvkContext::wivrnDepthBeforeClear(
++    const Rc<DxvkImage>&          image,
++          bool                    hasClearVal,
++          float                   clearVal,
++          bool                    inferred) {
++    if (!m_wivrnDepth || !image)
++      return;
++
++    DxvkWivrnDepthCapture capture;
++
++    if (m_wivrnDepth->beginPreClearCapture(image, capture)) {
++      this->wivrnDepthDispatch(capture);
++      m_wivrnDepth->stagePreClearCapture(capture, inferred);
++    }
++
++    m_wivrnDepth->onDepthCleared(image.ptr(), hasClearVal, clearVal);
++  }
++
++
++  void DxvkContext::wivrnDepthSubmit() {
++    if (!m_wivrnDepth)
++      return;
++
++    DxvkWivrnDepthCapture capture;
++
++    if (!m_wivrnDepth->beginCapture(capture))
++      return;
++
++    this->wivrnDepthDispatch(capture);
++    m_wivrnDepth->endCapture(capture);
++  }
++
++
+   void DxvkContext::generateMipmapsCs(
+     const Rc<DxvkImageView>&        imageView) {
+     this->invalidateState();
+@@ -6362,6 +7218,22 @@ namespace dxvk {
+     if (lateClearCount)
+       std::swap(m_state.om.renderAreaLo, m_state.om.renderAreaHi);
+ 
++    // WiVRn depth export: remember the depth buffer of scene passes
++    if (unlikely(dxvkWivrnDepthEnabled()) && depthTarget.view) {
++      if (!m_wivrnDepth)
++        m_wivrnDepth = std::make_unique<DxvkWivrnDepth>(m_device.ptr());
++
++      const auto& wivrnColor = framebufferInfo.getColorTarget(0u);
++
++      m_wivrnDepth->notePass(VkExtent2D { fbSize.width, fbSize.height }, fbSize.layers,
++        wivrnColor.view ? wivrnColor.view->info().format : VK_FORMAT_UNDEFINED,
++        depthTarget.view->info().format,
++        depthTarget.view->image(),
++        depthTarget.view.ptr(),
++        ops.depthOps.loadOpD == VK_ATTACHMENT_LOAD_OP_CLEAR,
++        ops.depthOps.clearValue.depth);
++    }
++
+     // On drivers that don't natively support secondary command buffers, only use
+     // them to enable MSAA resolve attachments. Also ignore render passes with only
+     // one color attachment here since those tend to only have a small number of
+@@ -6376,7 +7248,10 @@ namespace dxvk {
+         useSecondaryCmdBuffer |= depthStencilAspects || colorInfoCount > 1u || !hasMipmappedRt;
+     }
+ 
+-    if (useSecondaryCmdBuffer) {
++    // Legacy also records MSAA passes in secondary buffers on desktop GPUs.
++    // VRS attachment setup and dynamic state must accompany the primary pass.
++    // Keep the legacy resolve path intact when gaze VRS is not requested.
++    if (useSecondaryCmdBuffer && !dxvkGazeVrsEnabled(m_device.ptr())) {
+       // Begin secondary command buffer on tiling GPUs so that subsequent
+       // resolve, discard and clear commands can modify render pass ops.
+       m_flags.set(DxvkContextFlag::GpRenderPassSecondaryCmd);
+@@ -6385,7 +7260,63 @@ namespace dxvk {
+ 
+       m_cmd->beginSecondaryCommandBuffer(inheritance);
+     } else {
+-      // Begin rendering right away on regular GPUs
++      // Gaze-driven VRS: attach a shading rate image to eye passes
++      m_gazeVrsPass = DxvkGazeVrs::PrepareResult::Skip;
++      m_gazeVrsUseDrawFilter = false;
++      m_gazeVrsDrawFull = false;
++      m_gazeVrsRateDirty = true;
++
++      if (dxvkGazeVrsEnabled(m_device.ptr())) {
++        if (!m_gazeVrs)
++          m_gazeVrs = std::make_unique<DxvkGazeVrs>(m_device.ptr());
++
++        auto& gazeInfo = m_state.om.renderingInfo.gazeVrs;
++        gazeInfo = { VK_STRUCTURE_TYPE_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_INFO_KHR };
++
++        const auto& gazeColor = framebufferInfo.getColorTarget(0u);
++
++        m_gazeVrsPass = m_gazeVrs->prepare(m_cmd.ptr(),
++          VkExtent2D { fbSize.width, fbSize.height }, fbSize.layers,
++          gazeColor.view ? gazeColor.view->info().format : VK_FORMAT_UNDEFINED,
++          gazeColor.view ? gazeColor.view->image()->info().sampleCount : VK_SAMPLE_COUNT_1_BIT,
++          framebufferInfo.getDepthTarget().view != nullptr,
++          gazeInfo,
++          m_gazeVrsUseDrawFilter);
++
++        if (m_gazeVrsPass == DxvkGazeVrs::PrepareResult::Attach) {
++          renderingInfo.pNext = &gazeInfo;
++
++          static uint32_t gazeVpLogCount = 0u;
++
++          if (gazeVpLogCount < 20u) {
++            gazeVpLogCount++;
++
++            const auto& gvp = m_state.vp.viewports[0];
++            const auto& gsc = m_state.vp.scissorRects[0];
++
++            Logger::info(str::format("GazeVRS: pass fb ", fbSize.width, "x", fbSize.height,
++              " viewport(x=", gvp.x, " y=", gvp.y, " w=", gvp.width, " h=", gvp.height, ")",
++              " scissor(x=", gsc.offset.x, " y=", gsc.offset.y, " w=", gsc.extent.width, " h=", gsc.extent.height, ")",
++              " viewports=", m_state.vp.viewportCount));
++          }
++        }
++      }
++
++      if (m_gazeVrs) {
++        const bool startFull = (m_gazeVrsPass != DxvkGazeVrs::PrepareResult::Attach) || m_gazeVrsUseDrawFilter;
++        VkExtent2D fragmentSize = { 1u, 1u };
++        VkFragmentShadingRateCombinerOpKHR combiner[2] = {
++          VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR,
++          startFull ? VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR
++                    : VK_FRAGMENT_SHADING_RATE_COMBINER_OP_REPLACE_KHR };
++        m_cmd->cmdSetFragmentShadingRate(&fragmentSize, combiner);
++        m_gazeVrsDrawFull = startFull;
++        m_gazeVrsRateDirty = false;
++      }
++
++      if (unlikely(m_wivrnDepth))
++        m_wivrnDepth->notePassVrs(m_gazeVrsPass == DxvkGazeVrs::PrepareResult::Attach);
++
+       m_cmd->cmdBeginRendering(DxvkCmdBuffer::ExecBuffer, &renderingInfo);
+     }
+ 
+@@ -6435,11 +7366,51 @@ namespace dxvk {
+       m_cmd->cmdExecuteCommands(1, &cmdBuffer);
+     }
+ 
++    if (g_gazeDot.passActive) {
++      g_gazeDot.passActive = false;
++
++      for (uint32_t i = 0u; i < g_gazeDot.count && i < 16u; i++) {
++        const auto& d = g_gazeDot.dots[i];
++
++        int32_t x0 = std::max(0, d.x - d.r);
++        int32_t y0 = std::max(0, d.y - d.r);
++        int32_t x1 = std::min(g_gazeDot.width,  d.x + d.r);
++        int32_t y1 = std::min(g_gazeDot.height, d.y + d.r);
++
++        if (x1 <= x0 || y1 <= y0)
++          continue;
++
++        VkClearAttachment dotClear = { };
++        dotClear.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
++        dotClear.colorAttachment = 0u;
++        dotClear.clearValue.color.float32[0] = d.rgb[0];
++        dotClear.clearValue.color.float32[1] = d.rgb[1];
++        dotClear.clearValue.color.float32[2] = d.rgb[2];
++        dotClear.clearValue.color.float32[3] = 1.0f;
++
++        VkClearRect dotRect = { };
++        dotRect.rect.offset = { x0, y0 };
++        dotRect.rect.extent = { uint32_t(x1 - x0), uint32_t(y1 - y0) };
++        dotRect.baseArrayLayer = 0u;
++        dotRect.layerCount = 1u;
++
++        m_cmd->cmdClearAttachments(DxvkCmdBuffer::ExecBuffer, 1, &dotClear, 1, &dotRect);
++      }
++    }
++
+     // End actual rendering command
+     m_cmd->cmdEndRendering(DxvkCmdBuffer::ExecBuffer);
+ 
++    m_gazeVrsPass = DxvkGazeVrs::PrepareResult::Skip;
++    m_gazeVrsUseDrawFilter = false;
++    m_gazeVrsDrawFull = false;
++    m_gazeVrsRateDirty = true;
++
+     // Emit render target barriers
+     releaseRenderTargets();
++
++    if (unlikely(m_wivrnDepth))
++      m_wivrnDepth->finishActivePass();
+   }
+   
+   
+@@ -6602,6 +7573,7 @@ namespace dxvk {
+ 
+     m_flags.clr(DxvkContextFlag::GpHasPushData);
+ 
++    m_gazeVrsRateDirty = true;
+     m_state.gp.pipeline = nullptr;
+   }
+   
+@@ -6667,6 +7639,9 @@ namespace dxvk {
+       : DxvkContextFlags(DxvkContextFlag::GpDirtyRasterizerState,
+                          DxvkContextFlag::GpDirtyDepthBias));
+ 
++    if (m_state.gp.flags.test(DxvkGraphicsPipelineFlag::HasRasterizerDiscard))
++      m_gazeVrsRateDirty = true;
++
+     // Retrieve and bind actual Vulkan pipeline handle
+     auto pipelineInfo = m_state.gp.pipeline->getPipelineHandle(m_state.gp.state);
+ 
+@@ -7917,6 +8892,38 @@ namespace dxvk {
+   }
+ 
+ 
++  void DxvkContext::updateGazeVrsDrawRate() {
++    if (!m_gazeVrs)
++      return;
++
++    const bool attached = m_gazeVrsPass == DxvkGazeVrs::PrepareResult::Attach;
++    bool wantFull = !attached;
++
++    if (m_gazeVrsPass != DxvkGazeVrs::PrepareResult::Skip && m_gazeVrsUseDrawFilter) {
++      const bool depthTest = m_state.dyn.depthStencilState.depthTest();
++      const bool depthWrite = m_state.dyn.depthStencilState.depthWrite();
++      const bool stereoDraw = m_gazeVrs->evaluateDraw(
++        m_state.vp.viewports.data(), m_state.vp.viewportCount,
++        depthTest, depthWrite, attached);
++      if (attached)
++        wantFull = !stereoDraw;
++    }
++
++    if (!m_gazeVrsRateDirty && wantFull == m_gazeVrsDrawFull)
++      return;
++
++    // KEEP uses the 1x1 pipeline rate; REPLACE applies the gaze attachment.
++    VkExtent2D fragmentSize = { 1u, 1u };
++    VkFragmentShadingRateCombinerOpKHR combiner[2] = {
++      VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR,
++      wantFull ? VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR
++               : VK_FRAGMENT_SHADING_RATE_COMBINER_OP_REPLACE_KHR };
++    m_cmd->cmdSetFragmentShadingRate(&fragmentSize, combiner);
++    m_gazeVrsDrawFull = wantFull;
++    m_gazeVrsRateDirty = false;
++  }
++
++
+   template<VkPipelineBindPoint BindPoint>
+   void DxvkContext::updatePushData() {
+     m_flags.clr(DxvkContextFlag::DirtyPushData);
+@@ -8221,6 +9228,29 @@ namespace dxvk {
+       this->updateTransformFeedbackState();
+     
+     this->updateDynamicState();
++
++    if (unlikely(m_gazeVrs && !m_state.gp.flags.test(DxvkGraphicsPipelineFlag::HasRasterizerDiscard)
++              && (m_gazeVrsRateDirty || (m_gazeVrsPass != DxvkGazeVrs::PrepareResult::Skip && m_gazeVrsUseDrawFilter))))
++      this->updateGazeVrsDrawRate();
++
++    if (unlikely(m_wivrnDepth && m_state.om.framebufferInfo.getDepthTarget().view
++              && m_state.om.framebufferInfo.getDepthTarget().view->info().mipIndex == 0u
++              && m_state.dyn.depthStencilState.depthWrite()))
++      m_wivrnDepth->noteDepthWrite(m_state.om.framebufferInfo.getDepthTarget().view->image(),
++        m_state.dyn.depthStencilState.depthTest()
++          && m_state.dyn.depthStencilState.depthCompareOp() != VK_COMPARE_OP_ALWAYS);
++
++    if (unlikely(m_wivrnDepth && m_state.om.framebufferInfo.getDepthTarget().view)) {
++      const auto& ds = m_state.dyn.depthStencilState;
++      const auto& vp = m_state.vp.viewports[0];
++      m_wivrnDepth->noteDraw(ds.depthTest(), ds.depthWrite(), ds.depthCompareOp(), vp.minDepth, vp.maxDepth);
++    }
++
++    if (unlikely(m_wivrnDepth && m_wivrnDepth->wantsVsCbObservation())) {
++      const auto& ds = m_state.dyn.depthStencilState;
++      if (ds.depthTest() && ds.depthCompareOp() != VK_COMPARE_OP_ALWAYS)
++        this->wivrnDepthObserveVsCbs();
++    }
+     
+     if (m_flags.all(DxvkContextFlag::GpHasPushData, DxvkContextFlag::DirtyPushData))
+       this->updatePushData<VK_PIPELINE_BIND_POINT_GRAPHICS>();
+@@ -8776,7 +9806,7 @@ namespace dxvk {
+       copy.regionCount = 1;
+       copy.pRegions = &region;
+ 
+-      invalidateBuffer(info.buffer, Rc<DxvkResourceAllocation>(info.storage));
++      invalidateBuffer(info.buffer, Rc<DxvkResourceAllocation>(info.storage), true);
+ 
+       m_cmd->cmdCopyBuffer(DxvkCmdBuffer::ExecBuffer, &copy);
+       m_cmd->track(info.buffer, DxvkAccess::Move);
+@@ -9999,6 +11029,10 @@ namespace dxvk {
+     if (unlikely(!size))
+       return;
+ 
++    if ((srcAccess & vk::AccessWriteMask)
++     && (buffer.info().usage & (VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT)))
++      buffer.wivrnMarkWritten();
++
+     auto& batch = getBarrierBatch(cmdBuffer);
+ 
+     VkMemoryBarrier2 barrier = { VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
+@@ -10093,6 +11127,10 @@ namespace dxvk {
+           DxvkBuffer&               buffer,
+           VkPipelineStageFlags2     srcStages,
+           VkAccessFlags2            srcAccess) {
++    if ((srcAccess & vk::AccessWriteMask)
++     && (buffer.info().usage & (VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT)))
++      buffer.wivrnMarkWritten();
++
+     auto& transferBatch = getBarrierBatch(DxvkCmdBuffer::SdmaBuffer);
+     auto& graphicsBatch = getBarrierBatch(DxvkCmdBuffer::InitBarriers);
+ 
+diff --git a/src/dxvk/dxvk_context.h b/src/dxvk/dxvk_context.h
+index dacdfd5f17294e72c1a2b4de0ef90f111ae8f54d..3b4c4cc8a8b4475b9b109f08f454e2c59b6bc13e 100644
+--- a/src/dxvk/dxvk_context.h
++++ b/src/dxvk/dxvk_context.h
+@@ -6,6 +6,8 @@
+ #include "dxvk_context_state.h"
+ #include "dxvk_descriptor_heap.h"
+ #include "dxvk_descriptor_worker.h"
++#include "dxvk_gaze_vrs.h"
++#include "dxvk_wivrn_depth.h"
+ #include "dxvk_implicit_resolve.h"
+ #include "dxvk_latency.h"
+ #include "dxvk_objects.h"
+@@ -103,6 +105,14 @@ namespace dxvk {
+       const VkDebugUtilsLabelEXT*       reason,
+             DxvkSubmitStatus*           status);
+ 
++    /**
++     * \brief Exports scene depth to WiVRn on a VR submit
++     *
++     * Captures the depth buffer of the latest scene pass, if
++     * there is a new one. Does nothing unless DXVK_WIVRN_DEPTH=1.
++     */
++    void wivrnDepthSubmit();
++
+     /**
+      * \brief Synchronizes command list with WSI
+      *
+@@ -890,7 +900,8 @@ namespace dxvk {
+      */
+     void invalidateBuffer(
+       const Rc<DxvkBuffer>&           buffer,
+-            Rc<DxvkResourceAllocation>&& slice);
++            Rc<DxvkResourceAllocation>&& slice,
++            bool                        relocating = false);
+ 
+     /**
+      * \brief Ensures that buffer will not be relocated
+@@ -1334,6 +1345,12 @@ namespace dxvk {
+   private:
+     
+     Rc<DxvkDevice>          m_device;
++    std::unique_ptr<DxvkGazeVrs> m_gazeVrs;
++    std::unique_ptr<DxvkWivrnDepth> m_wivrnDepth;
++    DxvkGazeVrs::PrepareResult m_gazeVrsPass = DxvkGazeVrs::PrepareResult::Skip;
++    bool                    m_gazeVrsUseDrawFilter = false;
++    bool                    m_gazeVrsDrawFull = false;
++    bool                    m_gazeVrsRateDirty = true;
+     DxvkObjects*            m_common;
+ 
+     uint64_t                m_trackingId = 0u;
+@@ -1763,6 +1780,24 @@ namespace dxvk {
+     void updateTransformFeedbackState();
+ 
+     void updateDynamicState();
++    void updateGazeVrsDrawRate();
++    void wivrnDepthDispatch(DxvkWivrnDepthCapture& capture);
++    void wivrnAvatarMvRecordDraws(
++            uint32_t                            count,
++      const VkDrawIndexedIndirectCommand*       draws);
++    void wivrnAvatarMvDispatch(
++            DxvkWivrnDepthCapture&              capture,
++      const Rc<DxvkImageView>&                  depthView);
++    void wivrnDepthObserveVsCbs();
++    void wivrnDepthCheckClearDraw(
++      const DxvkImageView*          depthView,
++            uint32_t                vertices,
++            uint32_t                instances);
++    void wivrnDepthBeforeClear(
++      const Rc<DxvkImage>&          image,
++            bool                    hasClearVal,
++            float                   clearVal,
++            bool                    inferred = false);
+ 
+     template<VkPipelineBindPoint BindPoint>
+     void updatePushData();
+diff --git a/src/dxvk/dxvk_device_info.cpp b/src/dxvk/dxvk_device_info.cpp
+index 3b6f04431f4597dba853aa8c391019e7a027af2d..bbdf1f18d21a2d54dc956064c36eeb932e7f5ed5 100644
+--- a/src/dxvk/dxvk_device_info.cpp
++++ b/src/dxvk/dxvk_device_info.cpp
+@@ -45,6 +45,7 @@ namespace dxvk {
+     HANDLE_EXT(extVertexAttributeDivisor);         \
+     HANDLE_EXT(khrDynamicRenderingLocalRead);      \
+     HANDLE_EXT(khrExternalMemoryWin32);            \
++    HANDLE_EXT(khrFragmentShadingRate);            \
+     HANDLE_EXT(khrExternalSemaphoreWin32);         \
+     HANDLE_EXT(khrLoadStoreOpNone);                \
+     HANDLE_EXT(khrMaintenance5);                   \
+@@ -85,6 +86,7 @@ namespace dxvk {
+     HANDLE_EXT(extSampleLocations);                \
+     HANDLE_EXT(extTransformFeedback);              \
+     HANDLE_EXT(extVertexAttributeDivisor);         \
++    HANDLE_EXT(khrFragmentShadingRate);            \
+     HANDLE_EXT(khrMaintenance5);                   \
+     HANDLE_EXT(khrMaintenance6);                   \
+     HANDLE_EXT(khrMaintenance7);                   \
+@@ -980,6 +982,7 @@ namespace dxvk {
+       ENABLE_EXT_FEATURE(extVertexAttributeDivisor, vertexAttributeInstanceRateDivisor, false),
+       ENABLE_EXT_FEATURE(extVertexAttributeDivisor, vertexAttributeInstanceRateZeroDivisor, false),
+ 
++      ENABLE_EXT_FEATURE(khrFragmentShadingRate, attachmentFragmentShadingRate, false),
+       /* Tiler stuff */
+       ENABLE_EXT_FEATURE(khrDynamicRenderingLocalRead, dynamicRenderingLocalRead, false),
+ 
+diff --git a/src/dxvk/dxvk_device_info.h b/src/dxvk/dxvk_device_info.h
+index 9763fe36126d7b9a68cd696c6d8d07e57eac9a02..0c1110f66089db7427c863f334f5b6beeee6d606 100644
+--- a/src/dxvk/dxvk_device_info.h
++++ b/src/dxvk/dxvk_device_info.h
+@@ -38,6 +38,7 @@ namespace dxvk {
+     VkPhysicalDeviceSampleLocationsPropertiesEXT              extSampleLocations              = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLE_LOCATIONS_PROPERTIES_EXT };
+     VkPhysicalDeviceTransformFeedbackPropertiesEXT            extTransformFeedback            = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_PROPERTIES_EXT };
+     VkPhysicalDeviceVertexAttributeDivisorPropertiesEXT       extVertexAttributeDivisor       = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_EXT };
++    VkPhysicalDeviceFragmentShadingRatePropertiesKHR          khrFragmentShadingRate          = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_PROPERTIES_KHR };
+     VkPhysicalDeviceMaintenance5PropertiesKHR                 khrMaintenance5                 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_PROPERTIES_KHR };
+     VkPhysicalDeviceMaintenance6PropertiesKHR                 khrMaintenance6                 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_PROPERTIES_KHR };
+     VkPhysicalDeviceMaintenance7PropertiesKHR                 khrMaintenance7                 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_7_PROPERTIES_KHR };
+@@ -85,6 +86,7 @@ namespace dxvk {
+     VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT          extSwapchainMaintenance1        = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT };
+     VkPhysicalDeviceTransformFeedbackFeaturesEXT              extTransformFeedback            = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT };
+     VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT         extVertexAttributeDivisor       = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES };
++    VkPhysicalDeviceFragmentShadingRateFeaturesKHR            khrFragmentShadingRate          = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR };
+     VkPhysicalDeviceDynamicRenderingLocalReadFeatures         khrDynamicRenderingLocalRead    = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR };
+     VkBool32                                                  khrExternalMemoryWin32          = VK_FALSE;
+     VkBool32                                                  khrExternalSemaphoreWin32       = VK_FALSE;
+@@ -156,6 +158,7 @@ namespace dxvk {
+     VkExtensionProperties extSwapchainMaintenance1          = vk::makeExtension(VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME);
+     VkExtensionProperties extTransformFeedback              = vk::makeExtension(VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME);
+     VkExtensionProperties extVertexAttributeDivisor         = vk::makeExtension(VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME);
++    VkExtensionProperties khrFragmentShadingRate            = vk::makeExtension(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME);
+     VkExtensionProperties khrDynamicRenderingLocalRead      = vk::makeExtension(VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME);
+     VkExtensionProperties khrExternalMemoryWin32            = vk::makeExtension(VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME);
+     VkExtensionProperties khrExternalSemaphoreWin32         = vk::makeExtension(VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME);
+diff --git a/src/dxvk/dxvk_framebuffer.h b/src/dxvk/dxvk_framebuffer.h
+index e606f432b76f7370a5ad1230895394661915a933..ba0aba5b18409baecc45aaab63e1ec27802cfb93 100644
+--- a/src/dxvk/dxvk_framebuffer.h
++++ b/src/dxvk/dxvk_framebuffer.h
+@@ -68,6 +68,7 @@ namespace dxvk {
+     VkRenderingAttachmentInfo depth = { };
+     VkRenderingAttachmentInfo stencil = { };
+     VkRenderingInfo rendering = { };
++    VkRenderingFragmentShadingRateAttachmentInfoKHR gazeVrs = { };
+   };
+ 
+ 
+diff --git a/src/dxvk/dxvk_graphics.cpp b/src/dxvk/dxvk_graphics.cpp
+index 3243d86e3206a62f690d4b13c7c0e2ad0aeb2eef..4be2aebb534c6b163cc7421ef8e791d3a0c765c5 100644
+--- a/src/dxvk/dxvk_graphics.cpp
++++ b/src/dxvk/dxvk_graphics.cpp
+@@ -3,6 +3,7 @@
+ #include "../util/util_time.h"
+ 
+ #include "dxvk_device.h"
++#include "dxvk_gaze_vrs.h"
+ #include "dxvk_graphics.h"
+ #include "dxvk_pipemanager.h"
+ 
+@@ -490,6 +491,9 @@ namespace dxvk {
+     if (state.cbUseDynamicBlendConstants)
+       dynamicStates.push_back(VK_DYNAMIC_STATE_BLEND_CONSTANTS);
+ 
++    if (dxvkGazeVrsEnabled(m_device))
++      dynamicStates.push_back(VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR);
++
+     VkPipelineDynamicStateCreateInfo dyInfo = { VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
+ 
+     if (!dynamicStates.empty()) {
+@@ -514,6 +518,10 @@ namespace dxvk {
+     VkPipelineCreateFlags2CreateInfo flags = { VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO, &state.rtInfo };
+     flags.flags = VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR;
+ 
++    // Required for every pipeline drawn in a pass with a shading rate attachment.
++    if (dxvkGazeVrsEnabled(m_device))
++      flags.flags |= VK_PIPELINE_CREATE_2_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
++
+     if (state.feedbackLoop & VK_IMAGE_ASPECT_COLOR_BIT)
+       flags.flags |= VK_PIPELINE_CREATE_2_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
+ 
+@@ -789,6 +797,9 @@ namespace dxvk {
+       dyStates[dyInfo.dynamicStateCount++] = VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE;
+     }
+ 
++    if (!flags.test(DxvkGraphicsPipelineFlag::HasRasterizerDiscard) && dxvkGazeVrsEnabled(device))
++      dyStates[dyInfo.dynamicStateCount++] = VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR;
++
+     if (state.useDynamicStencilTest()) {
+       dyStates[dyInfo.dynamicStateCount++] = VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE;
+       dyStates[dyInfo.dynamicStateCount++] = VK_DYNAMIC_STATE_STENCIL_OP;
+@@ -1366,6 +1377,10 @@ namespace dxvk {
+     VkPipelineCreateFlags2CreateInfo flags = { VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO };
+     flags.flags = vs.linkFlags | fs.linkFlags;
+ 
++    // Required for every pipeline drawn in a pass with a shading rate attachment.
++    if (dxvkGazeVrsEnabled(m_device))
++      flags.flags |= VK_PIPELINE_CREATE_2_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
++
+     if (m_device->canUseDescriptorHeap())
+       flags.flags |= VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT;
+ 
+@@ -1450,6 +1465,11 @@ namespace dxvk {
+ 
+     VkPipelineCreateFlags2CreateInfo flags = { VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO };
+ 
++    // Required for every pipeline drawn in a pass with a shading rate attachment
++    // (VUID-vkCmdDraw-imageView-06183), including rasterizer-discard pipelines.
++    if (dxvkGazeVrsEnabled(m_device))
++      flags.flags |= VK_PIPELINE_CREATE_2_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
++
+     if (key.foState.feedbackLoop & VK_IMAGE_ASPECT_COLOR_BIT)
+       flags.flags |= VK_PIPELINE_CREATE_2_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
+ 
+diff --git a/src/dxvk/dxvk_graphics.h b/src/dxvk/dxvk_graphics.h
+index 41c606c28f0b411e9e6e60dc3565ea61a5eac0f7..16326abdfeb0b244c3704de59ccf0bdf5a15d1ff 100644
+--- a/src/dxvk/dxvk_graphics.h
++++ b/src/dxvk/dxvk_graphics.h
+@@ -222,7 +222,7 @@ namespace dxvk {
+             DxvkGraphicsPipelineFlags       flags);
+ 
+     VkPipelineDynamicStateCreateInfo  dyInfo    = { VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
+-    std::array<VkDynamicState, 20>    dyStates  = { };
++    std::array<VkDynamicState, 24>    dyStates  = { };
+ 
+     bool eq(const DxvkGraphicsPipelineDynamicState& other) const;
+ 
+diff --git a/src/dxvk/dxvk_shader.cpp b/src/dxvk/dxvk_shader.cpp
+index 59cfef1f5383163c83923e090e8f0063c673f19f..b7554362c5b366343a91c8e7e779a0d57f3a3e6a 100644
+--- a/src/dxvk/dxvk_shader.cpp
++++ b/src/dxvk/dxvk_shader.cpp
+@@ -1,4 +1,5 @@
+ #include "dxvk_device.h"
++#include "dxvk_gaze_vrs.h"
+ #include "dxvk_pipemanager.h"
+ #include "dxvk_shader.h"
+ #include "dxvk_shader_io.h"
+@@ -375,6 +376,9 @@ namespace dxvk {
+     if (m_device->features().extExtendedDynamicState3.extendedDynamicState3DepthClipEnable)
+       dynamicStates.push_back(VK_DYNAMIC_STATE_DEPTH_CLIP_ENABLE_EXT);
+ 
++    if (dxvkGazeVrsEnabled(m_device))
++      dynamicStates.push_back(VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR);
++
+     VkPipelineDynamicStateCreateInfo dyInfo = { VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
+     dyInfo.dynamicStateCount  = dynamicStates.size();
+     dyInfo.pDynamicStates     = dynamicStates.data();
+@@ -412,6 +416,10 @@ namespace dxvk {
+     VkPipelineCreateFlags2CreateInfo flagsInfo = { VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO, &rtInfo };
+     flagsInfo.flags = VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR | flags;
+ 
++    // Required for every pipeline drawn in a pass with a shading rate attachment.
++    if (dxvkGazeVrsEnabled(m_device))
++      flagsInfo.flags |= VK_PIPELINE_CREATE_2_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
++
+     if (m_device->canUseDescriptorHeap())
+       flagsInfo.flags |= VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT;
+ 
+@@ -487,6 +495,9 @@ namespace dxvk {
+       dynamicStates.push_back(VK_DYNAMIC_STATE_SAMPLE_LOCATIONS_EXT);
+     }
+ 
++    if (dxvkGazeVrsEnabled(m_device))
++      dynamicStates.push_back(VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR);
++
+     VkPipelineDynamicStateCreateInfo dyInfo = { VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
+     dyInfo.dynamicStateCount  = dynamicStates.size();
+     dyInfo.pDynamicStates     = dynamicStates.data();
+@@ -515,6 +526,10 @@ namespace dxvk {
+     VkPipelineCreateFlags2CreateInfo flagsInfo = { VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO, &rtInfo };
+     flagsInfo.flags = VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR | flags;
+ 
++    // Required for every pipeline drawn in a pass with a shading rate attachment.
++    if (dxvkGazeVrsEnabled(m_device))
++      flagsInfo.flags |= VK_PIPELINE_CREATE_2_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
++
+     if (m_device->canUseDescriptorHeap())
+       flagsInfo.flags |= VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT;
+ 
+diff --git a/src/dxvk/dxvk_shader.h b/src/dxvk/dxvk_shader.h
+index 903b29b4c35ce4dcb00562111ec4863ef10955e9..f0c2f797f6d1547d5b4bc56c5c8bc30859fca3a8 100644
+--- a/src/dxvk/dxvk_shader.h
++++ b/src/dxvk/dxvk_shader.h
+@@ -7,6 +7,7 @@
+ #include "dxvk_limits.h"
+ #include "dxvk_pipelayout.h"
+ #include "dxvk_shader_io.h"
++#include "dxvk_wivrn_avatar_mv_info.h"
+ 
+ #include "../spirv/spirv_code_buffer.h"
+ 
+@@ -374,6 +375,35 @@ namespace dxvk {
+      */
+     static const std::string& getShaderDumpPath();
+ 
++    /**
++     * \brief Checks whether WiVRn Avatar Residual MV metadata is populated
++     */
++    bool hasAvatarMvInfo() const {
++      return m_avatarMvState.load(std::memory_order_acquire) == 2u;
++    }
++
++    /**
++     * \brief Queries WiVRn Avatar Residual MV metadata (call when hasAvatarMvInfo() is true)
++     */
++    const DxvkAvatarMvInfo& avatarMvInfo() const {
++      return m_avatarMvInfo;
++    }
++
++    /**
++     * \brief Atomically publishes WiVRn Avatar Residual MV metadata once
++     * \returns \c true if this call was the first to publish the metadata
++     */
++    bool setAvatarMvInfo(const DxvkAvatarMvInfo& info) {
++      uint8_t expected = 0u;
++      if (m_avatarMvState.compare_exchange_strong(expected, 1u, std::memory_order_acq_rel)) {
++        m_avatarMvInfo = info;
++        m_avatarMvState.store(2u, std::memory_order_release);
++        return true;
++      }
++      while (m_avatarMvState.load(std::memory_order_acquire) == 1u) { }
++      return false;
++    }
++
+   private:
+ 
+     static std::atomic<uint32_t>  s_cookie;
+@@ -384,6 +414,8 @@ namespace dxvk {
+     std::atomic<bool>             m_needsCompile = { true };
+ 
+     std::optional<DxvkShaderMetadata> m_metadata;
++    std::atomic<uint8_t>          m_avatarMvState = { 0u };
++    DxvkAvatarMvInfo              m_avatarMvInfo = { };
+ 
+   };
+   
+diff --git a/src/dxvk/meson.build b/src/dxvk/meson.build
+index 40f4cc05c49a62ba0d12bb02c85477af7d6cc186..edcc0148e9924e2992eb896716032d8390b255ac 100644
+--- a/src/dxvk/meson.build
++++ b/src/dxvk/meson.build
+@@ -5,6 +5,14 @@ dxvk_shaders = files([
+   'shaders/dxvk_dummy_frag.frag',
+ 
+   'shaders/dxvk_mipgen.comp',
++  'shaders/dxvk_wivrn_depth.comp',
++  'shaders/dxvk_wivrn_depth_ms.comp',
++  'shaders/dxvk_wivrn_mv_ib_minmax.comp',
++  'shaders/dxvk_wivrn_mv_extract_pos.comp',
++  'shaders/dxvk_wivrn_mv_replay_vert.vert',
++  'shaders/dxvk_wivrn_mv_replay_frag.frag',
++  'shaders/dxvk_wivrn_mv_replay_ms.frag',
++  'shaders/dxvk_wivrn_mv_quantize.comp',
+ 
+   'shaders/dxvk_present_frag.frag',
+   'shaders/dxvk_present_frag_blit.frag',
+@@ -50,6 +58,10 @@ dxvk_src = [
+   'dxvk_gpu_event.cpp',
+   'dxvk_gpu_query.cpp',
+   'dxvk_graphics.cpp',
++  'dxvk_gaze_vrs.cpp',
++  'dxvk_gaze_source.cpp',
++  'dxvk_wivrn_avatar_mv.cpp',
++  'dxvk_wivrn_depth.cpp',
+   'dxvk_image.cpp',
+   'dxvk_implicit_resolve.cpp',
+   'dxvk_instance.cpp',
+diff --git a/src/vulkan/vulkan_loader.h b/src/vulkan/vulkan_loader.h
+index 7d0263238a7c4865d9894331ddbfe54ef619fd85..705187fbb2c555e0a9588a487cfdf84d6ab5711c 100644
+--- a/src/vulkan/vulkan_loader.h
++++ b/src/vulkan/vulkan_loader.h
+@@ -175,6 +175,10 @@ namespace dxvk::vk {
+     #ifdef VK_EXT_sample_locations
+     VULKAN_FN(vkGetPhysicalDeviceMultisamplePropertiesEXT);
+     #endif
++
++    #ifdef VK_KHR_fragment_shading_rate
++    VULKAN_FN(vkGetPhysicalDeviceFragmentShadingRatesKHR);
++    #endif
+   };
+   
+   
+@@ -447,6 +451,10 @@ namespace dxvk::vk {
+     VULKAN_FN(vkCmdSetSampleLocationsEXT);
+     #endif
+ 
++    #ifdef VK_KHR_fragment_shading_rate
++    VULKAN_FN(vkCmdSetFragmentShadingRateKHR);
++    #endif
++
+     #ifdef VK_EXT_shader_module_identifier
+     VULKAN_FN(vkGetShaderModuleCreateInfoIdentifierEXT);
+     VULKAN_FN(vkGetShaderModuleIdentifierEXT);
+diff --git a/version.h.in b/version.h.in
+index e9cc1c3a2e189bb768bda64218c7f74592959f80..14054bcf8a96919146739d954ef5fac2ee2d46c3 100644
+--- a/version.h.in
++++ b/version.h.in
+@@ -1,3 +1,3 @@
+ #pragma once
+ 
+-#define DXVK_VERSION "@VCS_TAG@"
++#define DXVK_VERSION "v2.7.1-668-g2cae043bdf767c8-dfr-wivrn-r2"
